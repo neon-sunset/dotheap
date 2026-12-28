@@ -861,3 +861,76 @@ fn bin_heads_do_not_root_the_preceding_allocation() {
     graph.chunks[1].state = ChunkState::InUse;
     assert!(!graph.bin_link(&dump, owner, 0x1090, 0x1040));
 }
+
+#[test]
+fn competing_native_references_are_separate_from_leak_findings() {
+    use crate::checks::Cell;
+    let directory = tempfile::tempdir().unwrap();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/generate-compatibility-fixtures.py");
+    assert!(
+        Command::new(if cfg!(windows) { "python" } else { "python3" })
+            .arg(script)
+            .arg(directory.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    let snapshot = HeapSnapshot::open(
+        &directory.path().join("reference-rooted.dmp"),
+        Vec::new(),
+        None,
+        AnalysisOptions::default(),
+        CacheChoice::None,
+        |_, _| {},
+    )
+    .unwrap();
+    // Object 2 is dead. Object 0 is live and shares the last allocation.
+    let mut data = NativeGraphData {
+        chunks: (0..5)
+            .map(|i| Chunk {
+                start: (i + 1) << 21,
+                size: 1 << 20,
+                state: ChunkState::InUse,
+            })
+            .collect(),
+        root_chunks: BTreeSet::from([0]),
+        edge_start: vec![0, 2, 2, 2, 2, 2],
+        edge_targets: vec![1, 2],
+        edge_exact: vec![true, false],
+        referrer_start: vec![0, 0, 1, 2, 2, 2],
+        referrer_items: vec![0, 0],
+        owned_chunks: BTreeMap::from([(0, vec![4]), (2, vec![0, 1, 2, 3, 4])]),
+        chunk_owners: BTreeMap::from([
+            (0, vec![2]),
+            (1, vec![2]),
+            (2, vec![2]),
+            (3, vec![2]),
+            (4, vec![2, 0]),
+        ]),
+        ..Default::default()
+    };
+    data.compute_reach(&snapshot);
+    snapshot
+        .memo("native graph", || {
+            Ok(NativeGraph {
+                data: Arc::new(data),
+                symbols: snapshot.symbols()?,
+                nearest_class: OnceLock::new(),
+            })
+        })
+        .unwrap();
+    let report = snapshot.native_held_by_dead_check().unwrap();
+    assert_eq!(report.findings.len(), 1);
+    assert_eq!(report.findings[0].bytes, 1 << 20);
+    assert_eq!(report.sections[0].rows.len(), 1);
+    let rows = &report.sections[1].rows;
+    assert_eq!(rows.len(), 3);
+    for kind in ["direct native root", "chunk start", "interior only"] {
+        assert!(
+            rows.iter().any(
+                |row| matches!(&row.cells[4], Cell::Text(s) if s == kind) && row.samples == [2]
+            )
+        );
+    }
+}

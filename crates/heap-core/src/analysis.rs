@@ -21,7 +21,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
-const CACHE_FORMAT: &str = "rust-16";
+const CACHE_FORMAT: &str = "rust-17";
 
 pub fn convert_dump(
     source: &Path,

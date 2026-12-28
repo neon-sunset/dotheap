@@ -327,9 +327,9 @@
     {
       "name": "native-held-by-dead",
       "usage": "<core>",
-      "summary": "native allocations referenced only by dead managed objects",
+      "summary": "native allocations referenced by dead managed objects",
       "options": [],
-      "details": "Shows allocated malloc chunks referenced only by dead managed objects,\ngrouped by type and field. No pending finalizer remains for those owners.\nThe memory may have leaked, or malloc may have reused a freed allocation\nwhile the dead object still contains its old address."
+      "details": "Shows allocated malloc chunks referenced only by dead managed objects,\ngrouped by type and field. No pending finalizer remains for those owners.\nThe memory may have leaked, or malloc may have reused a freed allocation\nwhile the dead object still contains its old address. Chunks with other\nnative references appear separately and do not count toward findings."
     },
     {
       "name": "boxed",

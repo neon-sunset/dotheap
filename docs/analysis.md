@@ -80,6 +80,10 @@ and function-pointer fields, including inherited fields, nested structs and arra
 Integers, floating-point values, managed references and padding are excluded. Native words in
 stacks, registers, library data, anonymous mappings and malloc chunks are scanned conservatively.
 
+A glibc bin link can point to the last word of an allocation because the next chunk's
+header overlaps it. Dotheap excludes the link when that next chunk is free and points
+back to the bin head. Other pointers to the same word still count.
+
 Freed chunks in tcache and fastbin lists are excluded. Tcache entries are found through each
 thread's `tcache_perthread_struct` and the process-wide `tcache_key`. Each chunk in use is classified
 by the references that reach it:
@@ -125,6 +129,12 @@ These matches do not add retention edges to the graph.
 Their finalizers may release it; inspect whether earlier disposal could have released the resources.
 `native-held-by-dead` groups chunks by referring type and field. A hit can mean a native leak, or
 that malloc reused an allocation while the dead object retained a stale pointer.
+
+The **Other native references** section lists allocations whose direct managed referrers
+are all dead but which also have another path from a root. It distinguishes a direct
+native root, a pointer to the allocation start from another chunk, and matches only
+to the interior. Uninitialized buffers can contain addresses left by earlier allocations.
+An interior pointer can also be valid. These rows do not contribute to the leak finding.
 
 ### Allocator and mapping analysis
 

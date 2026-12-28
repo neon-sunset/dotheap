@@ -91,29 +91,57 @@ impl HeapSnapshot {
             let mut report = CheckReport::new(
                 "native-held-by-dead",
                 "Native memory of dead objects",
-                "Malloc chunks referenced only by dead managed objects, with no pending \
+                "Malloc chunks referenced by dead managed objects, with no pending \
                     finalizer for those owners. The object may have died without freeing the \
                     memory, or malloc may have reused a freed allocation while the dead field \
                     retained its old pointer.",
             );
             let graph = self.native_graph()?;
-            let mut groups: BTreeMap<(String, String), RetainedGroup> = BTreeMap::new();
+            let mut groups = BTreeMap::new();
+            let mut total = 0;
             for (index, chunk) in graph.chunks.iter().enumerate() {
-                if !graph.is_in_use(index) || graph.reach[index] != Reach::DeadManaged {
+                if !graph.is_in_use(index) {
                     continue;
                 }
-                let Some(owner) = graph.nearest_owner(index) else {
-                    continue;
+                let (owner, other) = if graph.reach[index] == Reach::DeadManaged {
+                    let Some(owner) = graph.nearest_owner(index) else {
+                        continue;
+                    };
+                    total += chunk.size;
+                    (owner, None)
+                } else {
+                    let Some(owners) = graph.chunk_owners.get(&(index as i32)) else {
+                        continue;
+                    };
+                    if owners.iter().any(|&o| self.graph.live[o] != 0) {
+                        continue;
+                    }
+                    let Some(&owner) = owners.first() else {
+                        continue;
+                    };
+                    let evidence = if graph.root_chunks.contains(&(index as i32)) {
+                        "direct native root"
+                    } else if graph
+                        .referrers(index)
+                        .iter()
+                        .any(|&r| graph.pointer_is_exact(r as usize, index))
+                    {
+                        "chunk start"
+                    } else {
+                        "interior only"
+                    };
+                    (owner, Some(evidence))
                 };
                 let field = graph.owner_field(owner, index, self).unwrap_or_default();
-                let group = groups.entry((self.type_name(owner), field)).or_default();
+                let group = groups
+                    .entry((self.type_name(owner), field, other))
+                    .or_insert_with(RetainedGroup::default);
                 group.chunks += 1;
                 group.bytes += chunk.size;
                 if group.samples.len() < 20 {
                     group.samples.push(owner);
                 }
             }
-            let total: u64 = groups.values().map(|g| g.bytes).sum();
             let mut groups: Vec<_> = groups.into_iter().collect();
             groups.sort_by(|(a, av), (b, bv)| bv.bytes.cmp(&av.bytes).then_with(|| a.cmp(b)));
             let mut section = CheckSection::new(
@@ -121,21 +149,34 @@ impl HeapSnapshot {
                 "Bytes: the malloc chunks that the dead objects of the type retain through the field.",
                 &["chunks", "bytes", "type", "field"],
             );
-            section.rows = groups
-                .into_iter()
-                .map(|((name, field), g)| {
-                    CheckRow::new(
-                        vec![
-                            Cell::int(g.chunks),
-                            Cell::Bytes(g.bytes),
-                            Cell::text(name),
-                            Cell::text(field),
-                        ],
-                        g.samples,
-                    )
-                })
-                .collect();
+            let mut shared = CheckSection::new(
+                "Other native references",
+                "Only dead managed objects point directly to these chunks from managed fields. \
+                 A native root or a pointer from another chunk also reaches them. \
+                 Interior pointers can be valid or stale. These bytes are excluded from findings.",
+                &["chunks", "bytes", "type", "field", "native match"],
+            );
+            for ((name, field, other), g) in groups {
+                let mut row = CheckRow::new(
+                    vec![
+                        Cell::int(g.chunks),
+                        Cell::Bytes(g.bytes),
+                        Cell::text(name),
+                        Cell::text(field),
+                    ],
+                    g.samples,
+                );
+                if let Some(evidence) = other {
+                    row.cells.push(Cell::text(evidence));
+                    shared.rows.push(row);
+                } else {
+                    section.rows.push(row);
+                }
+            }
             report.sections.push(section);
+            if !shared.rows.is_empty() {
+                report.sections.push(shared);
+            }
             if total >= 1 << 20 {
                 report.findings.push(Finding {
                     bytes: total,

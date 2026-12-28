@@ -289,7 +289,7 @@ and detailed views. See the [analysis reference](docs/analysis.md) for interpret
 | `instance-counts` | High counts of commonly shared or disposable types, grouped by owner. |
 | `exceptions` | Repeated throw sites, retained exceptions and unobserved faulted tasks. |
 | `connections`, `network`, `files` | Requests, queues, sockets, file handles, pending I/O and mapped or deleted files. Native file descriptors are estimates. |
-| `finalizer-backlog`, `native-held-by-dead` | Native memory waiting for finalizers or referenced only by dead managed objects. Stale pointers can resemble leaks. |
+| `finalizer-backlog`, `native-held-by-dead` | Native memory waiting for finalizers or referenced by dead managed objects. Chunks with other native references are listed separately. |
 | `finalizable` | Registered, suppressed, resurrected, pending and dead objects of finalizable types. |
 
 Findings identify evidence to inspect. A high count or an unreferenced allocation alone does not
