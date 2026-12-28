@@ -1,10 +1,10 @@
 use crate::{
     bytes::ReadBytes,
-    core_dump::{CoreDump, Platform},
+    core_dump::{CoreDump, Platform, Thread},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -285,6 +285,46 @@ impl ContractDescriptor {
         } else {
             (next, 0)
         })
+    }
+
+    // Mach-O thread commands carry register sets but no OS thread IDs.
+    pub(crate) fn thread_contexts<'a>(&self, dump: &'a CoreDump) -> Vec<(u64, i32, &'a Thread)> {
+        let linux = dump.platform.is_linux();
+        let contexts: HashMap<_, _> = dump
+            .threads
+            .iter()
+            .filter_map(|t| {
+                let key = if linux {
+                    t.tid as usize
+                } else {
+                    dump.segment_index(t.stack_pointer)?
+                };
+                Some((key, t))
+            })
+            .collect();
+        self.threads(dump)
+            .into_iter()
+            .filter_map(|(thread, id)| {
+                if id <= 0 {
+                    return None;
+                }
+                let t = if linux {
+                    *contexts.get(&(id as usize))?
+                } else {
+                    let pointer =
+                        |name| dump.u64(thread.checked_add(self.offset("Thread", name)?)?);
+                    let lookup = |address| {
+                        let t = *contexts.get(&dump.segment_index(address)?)?;
+                        (address >= t.stack_pointer).then_some(t)
+                    };
+                    pointer("CachedStackBase")
+                        .and_then(|v| v.checked_sub(1))
+                        .and_then(lookup)
+                        .or_else(|| lookup(pointer("Frame")?))?
+                };
+                Some((thread, id, t))
+            })
+            .collect()
     }
 
     pub fn threads(&self, dump: &CoreDump) -> Vec<(u64, i32)> {

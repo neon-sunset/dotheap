@@ -11,12 +11,20 @@ arrays and repeated reference runs in value-type arrays. Both live and dead obje
 these slots. A missing or invalid descriptor stops analysis with an error that names the type.
 
 Roots include strong and pinned GC handles, thread statics, objects in the NonGC heap (Satori's
-immortal regions), and possible object pointers in registers and stacks above the stack pointer.
-Dotheap scans stacks and registers conservatively. A stale pointer can keep a dead object in
-the live graph. It can also reduce an owner's retained size. For example, a stack word pointing
-at a dictionary's internal table gives the table a path to a root that bypasses the dictionary.
-Dotheap excludes weak handles and stacks of exited threads. Dependent handles add an edge from
-the primary object to the secondary.
+immortal regions), and references from stacks and registers. Dotheap excludes weak handles and
+stacks of exited threads. Dependent handles add an edge from the primary object to the secondary.
+
+Dotheap reads the runtime's code maps, unwind records and GCInfo directly from the dump. It
+starts with a captured managed context or an active inlined P/Invoke frame. For each managed
+frame it can unwind and decode, Dotheap uses the instruction offset to find live references,
+including byrefs and registers saved in younger frames. `summary` reports the number of such
+frames as `gcInfoFrames`. This count applies to managed liveness. The thread view still
+estimates call stacks from return addresses.
+
+Native code, unsupported transitions, threads handling an exception and gaps in the unwind
+or GC data retain conservative scanning. A stale pointer there can keep a dead object in
+the live graph or reduce an owner's retained size. For example, a stack word pointing at a
+dictionary's internal table gives the table a path to a root that bypasses the dictionary.
 
 Native code keeps managed objects alive through GC handles. An ordinary native word equal to an
 object address is not a managed reference. `--native-roots` optionally treats words in writable

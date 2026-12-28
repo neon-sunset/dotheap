@@ -39,6 +39,12 @@ def check(binary, folder):
     assert not any("outside the supported" in w for w in summary["warnings"])
     verification = json.loads(subprocess.check_output([binary, "verify", dump, "--json"]))
     assert not verification["invalid"] and not verification["missingMemory"], verification
+    assert summary["dump"]["gcInfoFrames"] > 0, summary["dump"]
+    # The raw array address in a stackalloc slot must not bypass its owner.
+    owner, = report("instances", "Probe+Owner")["instances"]
+    assert owner["retained"] >= 65536, owner
+    local, = report("instances", "Probe+LiveLocal")["instances"]
+    assert local["state"] == "live", local
     network = report("network")
     assert {r["direction"] for r in network["requests"] if r["target"].endswith("/probe")} == {"incoming", "outgoing"}, network
     assert any(s["kind"] == "outgoing" and s["pendingReceives"] for s in network["sockets"]), network

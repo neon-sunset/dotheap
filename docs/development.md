@@ -143,12 +143,23 @@ from the matching DAC. Check the thread context, frame bounds and `ISOSStackRefE
 before interpreting an absent slot. The heap verifier checks object layouts and references.
 It cannot establish which stack slots are live.
 
-On a macOS arm64 demo dump from `11.0.2-satori.52135471084.1`, the DAC reported no errors
-walking 37 managed threads. Two words in the optimized `Main` frame pointed to a dictionary
-and its internal table. Neither appeared in the frame's GC roots. Replacing the conservative
-stack and register matches for those threads with the DAC results in an experimental build
-changed the dictionary's retained size from 40 to 180,640,632 bytes. The live count fell
-from 474,070 to 474,063. The shipped reader still scans conservatively.
+The [ExecutionManager](https://github.com/dotnet/runtime/blob/v11.0.1/docs/design/datacontracts/ExecutionManager.md),
+[StackWalk](https://github.com/dotnet/runtime/blob/v11.0.1/docs/design/datacontracts/StackWalk.md)
+and [GCInfo](https://github.com/dotnet/runtime/blob/v11.0.1/docs/design/datacontracts/GCInfo.md)
+contracts describe how to resolve a PC, unwind the managed frame and enumerate its live slots.
+For register roots, compare the register number and value at the reporting frame. The physical
+save slot may be several frames below it. For stack roots, compare the address, value and
+interior flag, including null slots. Compare both ways to catch missing and extra references.
+
+The initial comparison matched 2,463 slot records in 1,259 managed frames across five demo dumps.
+Those covered stock .NET 10.0.15 and 11.0.1 on Linux x64, and stock .NET 10.0.16, 11.0.1 and
+`11.0.2-satori.52135471084.1` on macOS arm64. In the Satori dump, a word in the optimized
+`Main` frame pointed to the response dictionary's internal table. GCInfo excluded that word,
+bringing the dictionary's retained size from 40 to 180,640,632 bytes.
+
+The .NET 11 probe above keeps both a live local and an integer copy of a pinned array address
+on the stack. It checks that the local remains live and the array still contributes to its
+owner's retained size.
 
 ## Code and packaging
 

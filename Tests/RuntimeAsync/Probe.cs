@@ -24,6 +24,18 @@ class Probe
     [MethodImpl(MethodImplOptions.NoInlining)]
     static async Task<int> Consume() => 4 + await ReadQueue();
 
+    sealed class Owner
+    {
+        public byte[] Payload = GC.AllocateArray<byte>(65536, pinned: true);
+    }
+
+    sealed class LiveLocal;
+    static readonly Owner Cache = new();
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static void SaveAddress(Span<nuint> words) =>
+        words[0] = Unsafe.As<byte[], nuint>(ref Cache.Payload);
+
     static void Main()
     {
         var app = WebApplication.Create();
@@ -38,9 +50,14 @@ class Probe
         var request = client.GetStringAsync(app.Urls.Single() + "/probe");
         if (!Entered.Wait(TimeSpan.FromSeconds(20))) throw new TimeoutException();
         var pending = Task.WhenAll(Add(), Consume());
+        var live = new LiveLocal();
+        Span<nuint> words = stackalloc nuint[1];
+        SaveAddress(words);
         GC.Collect();
         Console.WriteLine($"ready {Environment.ProcessId}");
         Console.ReadLine();
+        Console.WriteLine(words[0]);
+        GC.KeepAlive(live);
         GC.KeepAlive(request);
         GC.KeepAlive(pending);
     }

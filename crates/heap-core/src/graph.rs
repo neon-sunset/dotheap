@@ -8,6 +8,7 @@ use crate::{
     heap::ManagedHeap,
     progress::Progress,
     runtime::RuntimeInfo,
+    stack_roots::StackRoots,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -227,6 +228,7 @@ pub struct GcHandle {
 #[serde(rename_all = "camelCase")]
 pub struct GraphSaved {
     pub options: AnalysisOptions,
+    pub gc_info_frames: usize,
     pub live_count: usize,
     pub live_bytes: u64,
     pub pending_count: usize,
@@ -320,7 +322,7 @@ impl HeapGraph {
             }
         }
         let mut marker = Marker::new(heap, &tables, &references, &dependents)?;
-        marker.mark(runtime, options, progress.portion(0.4, 0.65));
+        let gc_info_frames = marker.mark(runtime, options, progress.portion(0.4, 0.65));
         heap.dump.check()?;
         let source_rows = CompressedRows::from_rows(&marker.root_lists, store, Some("sources"))?;
         marker.slots.sort_unstable_by_key(|s| s.0);
@@ -342,6 +344,7 @@ impl HeapGraph {
         let mut graph = Self {
             saved: GraphSaved {
                 options,
+                gc_info_frames,
                 live_count: 0,
                 live_bytes: 0,
                 pending_count: 0,
@@ -717,8 +720,7 @@ impl<'a> Marker<'a> {
     fn add(
         &mut self,
         source: RootSource,
-        scan: bool,
-        interior: bool,
+        roots: Option<&StackRoots>,
         values: impl IntoIterator<Item = (u64, u64)>,
     ) {
         let id = self.sources.len() as i32;
@@ -727,6 +729,14 @@ impl<'a> Marker<'a> {
             if v < self.heap.low || v >= self.heap.high {
                 return;
             }
+            let (slot, interior) = match (&source.kind, roots) {
+                (RootKind::Stack { .. }, Some(roots)) => (slot, roots.stack_slot(slot)),
+                (RootKind::Registers { .. }, Some(roots)) => (0, roots.register(slot as usize)),
+                (RootKind::Registers { .. }, None) => (0, Some(true)),
+                (RootKind::Stack { .. }, None) => (slot, Some(true)),
+                _ => (slot, Some(false)),
+            };
+            let Some(interior) = interior else { return };
             let i = if interior {
                 self.heap.object_containing(v)
             } else {
@@ -743,7 +753,7 @@ impl<'a> Marker<'a> {
                 found.push(i as i32);
             }
         };
-        if scan {
+        if source.start < source.end {
             let end = source.start + (source.end - source.start) / 8 * 8;
             self.heap.dump.scan(source.start, end, |address, bytes| {
                 // Align to the source, including when a compressed frame ends inside a word.
@@ -800,9 +810,13 @@ impl<'a> Marker<'a> {
         runtime: Option<&RuntimeInfo>,
         options: AnalysisOptions,
         progress: Progress<'_>,
-    ) {
+    ) -> usize {
         let heap = self.heap;
         let dump = &heap.dump;
+        let stack_roots = runtime
+            .and_then(|r| r.descriptor.as_ref())
+            .map(|d| StackRoots::collect(dump, d))
+            .unwrap_or_default();
         let source = |kind| RootSource {
             kind,
             start: 0,
@@ -811,9 +825,11 @@ impl<'a> Marker<'a> {
         for t in &dump.threads {
             self.add(
                 source(RootKind::Registers { tid: t.tid }),
-                false,
-                true,
-                t.registers.iter().map(|&v| (v, 0)),
+                stack_roots.get(&t.stack_pointer),
+                t.registers
+                    .iter()
+                    .enumerate()
+                    .map(|(index, &v)| (v, index as u64)),
             );
         }
         for kind in 0..12 {
@@ -830,8 +846,7 @@ impl<'a> Marker<'a> {
                         source(RootKind::Handles {
                             kind: handles::type_name(kind),
                         }),
-                        false,
-                        false,
+                        None,
                         values,
                     );
                 }
@@ -844,7 +859,7 @@ impl<'a> Marker<'a> {
             .flat_map(|r| (r.first_object..r.end_object).map(|i| (heap.addresses[i], 0)))
             .collect();
         if !immortal.is_empty() {
-            self.add(source(RootKind::Immortal {}), false, false, immortal);
+            self.add(source(RootKind::Immortal {}), None, immortal);
         }
         if let Some(runtime) = runtime
             && let Some(d) = &runtime.descriptor
@@ -863,8 +878,7 @@ impl<'a> Marker<'a> {
                 {
                     self.add(
                         source(RootKind::ThreadStatics { tid }),
-                        false,
-                        false,
+                        None,
                         [(value, slot)],
                     );
                 }
@@ -883,11 +897,11 @@ impl<'a> Marker<'a> {
             {
                 continue;
             }
-            let (start, kind, interior) = if let Some(t) = stacks.get(&i) {
+            let (start, kind, roots) = if let Some(t) = stacks.get(&i) {
                 (
                     seg.address.max(t.stack_pointer.saturating_sub(128) & !7),
                     RootKind::Stack { tid: t.tid },
-                    true,
+                    stack_roots.get(&t.stack_pointer),
                 )
             } else {
                 if !options.native_memory_roots {
@@ -904,7 +918,7 @@ impl<'a> Marker<'a> {
                 } else {
                     RootKind::Mapping { path: None }
                 };
-                (seg.address, kind, false)
+                (seg.address, kind, None)
             };
             self.add(
                 RootSource {
@@ -912,8 +926,7 @@ impl<'a> Marker<'a> {
                     start,
                     end: seg.end(),
                 },
-                true,
-                interior,
+                roots,
                 [],
             );
         }
@@ -946,8 +959,7 @@ impl<'a> Marker<'a> {
                     } else {
                         RootKind::FinalizerQueue {}
                     }),
-                    false,
-                    false,
+                    None,
                     values,
                 );
             }
@@ -957,6 +969,7 @@ impl<'a> Marker<'a> {
             self.pending[self.queue[k] as usize] = 1;
         }
         progress.report(1.0);
+        stack_roots.values().map(StackRoots::frame_count).sum()
     }
 }
 

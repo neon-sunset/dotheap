@@ -211,6 +211,9 @@ which layout matched; the [Satori reference](docs/analysis.md#satori-layouts-and
 lists supported layouts and explains region contents. .NET library and ASP.NET Core version
 warnings still apply to Satori dumps.
 
+Dotheap uses GCInfo from the dump to identify [live stack references](docs/analysis.md#managed-objects-and-liveness).
+It scans uncovered stack ranges conservatively. The summary reports how many frames used GCInfo.
+
 Native-only Linux processes get mapping, thread and glibc malloc analysis. This includes C, C++
 and Rust programs using glibc's allocator. Go's managed heap is outside malloc, so its dumps
 primarily provide mappings and stacks. Musl and other allocators have no chunk analysis; macOS

@@ -174,21 +174,10 @@ impl HeapSnapshot {
             let stacks = self.thread_stacks()?;
             let mut dump_thread = HashMap::new();
             if !self.dump.platform.is_linux()
-                && let Some(r) = &self.runtime
-                && let Some(offset) = r
-                    .descriptor
-                    .as_ref()
-                    .and_then(|d| d.offset("Thread", "Frame"))
+                && let Some(d) = self.runtime.as_ref().and_then(|r| r.descriptor.as_ref())
             {
-                for (thread, os_id) in r.threads(&self.dump) {
-                    if let Some(frame) = thread.checked_add(offset).and_then(|a| self.dump.u64(a))
-                        && let Some(t) = stacks
-                            .threads
-                            .iter()
-                            .find(|t| frame >= t.stack_pointer && frame < t.stack_end)
-                    {
-                        dump_thread.insert(os_id, t.tid);
-                    }
+                for (_, os_id, t) in d.thread_contexts(&self.dump) {
+                    dump_thread.insert(os_id, t.tid);
                 }
             }
             let locks: Vec<_> = self

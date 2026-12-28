@@ -447,7 +447,12 @@ impl HeapSnapshot {
                 if !caller.starts_with(RUNTIME_TASK) || !caller.ends_with("DispatchContinuations") {
                     continue;
                 }
-                for slot in (pair[0].slot + 8..pair[1].slot).step_by(8) {
+                // On x64 the stub can pass the continuation in a register.
+                // Include the resumed method's frame for its spill.
+                let start = thread.frames[..index]
+                    .last()
+                    .map_or(thread.stack_pointer, |f| f.slot + 8);
+                for slot in (start..pair[1].slot).step_by(8) {
                     let Some(frame) = self.dump.u64(slot).and_then(|p| self.heap.object_at(p))
                     else {
                         continue;

@@ -27,6 +27,9 @@ pub fn summary(c: &Context<'_>) -> Result<Value> {
     dump.add("netCore", optional(versions.net_core));
     dump.add("aspNetCore", optional(versions.asp_net_core));
     dump.add("threads", int(s.dump.threads.len()));
+    if heap.kind.gc != Gc::None {
+        dump.add("gcInfoFrames", int(graph.gc_info_frames));
+    }
     dump.add("objects", int(heap.count()));
     dump.add("liveObjects", int(graph.live_count));
     dump.add("pendingFinalizationObjects", int(graph.pending_count));
