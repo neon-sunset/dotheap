@@ -194,6 +194,17 @@ fn statics_include_types_without_instances_and_closed_generic_bases() {
         "an interface's per-instantiation data is not an array element MethodTable"
     );
     assert_eq!(fields.len(), 4);
+    let fields = m.names(&[]).static_field_slots(Some(&descriptor()));
+    assert_eq!(fields[&0x7410].method_table, 0x2800);
+    let mut legacy = descriptor();
+    legacy.types.insert(
+        "AppDomain".into(),
+        BTreeMap::from([("DomainAssemblyList".into(), 16)]),
+    );
+    m.word(0x1128, 0x1180);
+    m.word(0x1180, 0x1200);
+    let fields = m.names(&[]).static_field_slots(Some(&legacy));
+    assert_eq!(fields[&0x7410].method_table, 0x2800);
 }
 
 #[test]

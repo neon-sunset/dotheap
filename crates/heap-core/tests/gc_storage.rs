@@ -78,7 +78,7 @@ fn gc_storage_is_separate_from_free_space_and_unknown_data() {
             .unwrap()
             .success()
     );
-    for layout in ["legacy", "previous", "current"] {
+    for layout in ["legacy", "previous", "current", "bitmap", "swept"] {
         for (kind, storage) in [
             ("work-chunks", Some("mark work chunks")),
             ("finalization-storage", Some("finalization queue")),
@@ -144,6 +144,28 @@ fn gc_storage_is_separate_from_free_space_and_unknown_data() {
             }
         }
     }
+    let snapshot = HeapSnapshot::open(
+        &directory.path().join("allocator-metadata.dmp"),
+        vec![],
+        None,
+        AnalysisOptions::default(),
+        CacheChoice::None,
+        |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(snapshot.heap.regions.len(), 4);
+    assert_eq!(snapshot.heap.free_method_table, 0);
+    assert_eq!(
+        &**snapshot.satori_region_kinds().unwrap(),
+        &["mark work chunks", "allocator metadata", "free", "free"]
+    );
+    let totals = snapshot.totals();
+    assert_eq!(totals.committed_unused, (64 + 3) * 32768);
+    assert_eq!(totals.headers, 2 * 36888);
+    assert_eq!(totals.unparsed, 0);
+    let check = heap_core::verification::verify(&snapshot.heap, None, |_, _| {}).unwrap();
+    assert_eq!((check.invalid, check.missing_memory), (0, 0));
+
     let snapshot = HeapSnapshot::open(
         &directory.path().join("current.dmp"),
         vec![],

@@ -1,28 +1,16 @@
 use crate::{analysis::HeapSnapshot, heap::Gc};
 use serde::{Deserialize, Serialize};
-use std::ops::RangeInclusive;
 
-const SUPPORTED_MAJOR_MINOR: &str = "10.0";
-const SUPPORTED_PATCHES: RangeInclusive<u32> = 0..=14;
+const SUPPORTED: &str = "10.0.x and 11.0.x";
 
 fn is_supported(version: &str) -> bool {
     let Some((major_minor, patch)) = version.rsplit_once('.') else {
         return false;
     };
-    major_minor == SUPPORTED_MAJOR_MINOR
+    matches!(major_minor, "10.0" | "11.0")
         && (patch.len() == 1 || !patch.starts_with('0'))
         && patch.bytes().all(|byte| byte.is_ascii_digit())
-        && patch
-            .parse::<u32>()
-            .is_ok_and(|patch| SUPPORTED_PATCHES.contains(&patch))
-}
-
-fn supported_range() -> String {
-    format!(
-        "{SUPPORTED_MAJOR_MINOR}.{}–{SUPPORTED_MAJOR_MINOR}.{}",
-        SUPPORTED_PATCHES.start(),
-        SUPPORTED_PATCHES.end()
-    )
+        && patch.parse::<u32>().is_ok()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -55,7 +43,6 @@ impl HeapSnapshot {
             .and_then(product_version_info);
         let mut warnings = Vec::new();
         let note = "Results may be incomplete or incorrect.";
-        let supported = supported_range();
         if self.heap.kind.gc != Gc::Satori {
             if let Some(id) = &runtime_build_id
                 && runtime.is_none()
@@ -73,15 +60,20 @@ impl HeapSnapshot {
                 && !is_supported(v)
             {
                 warnings.push(format!(
-                    ".NET runtime {v} is outside the supported range ({supported}). {note}"
+                    ".NET runtime {v} is outside the supported range ({SUPPORTED}). {note}"
                 ));
             }
         }
         if let Some(v) = &net_core {
-            if !is_supported(v) {
+            let version = if self.heap.kind.gc == Gc::Satori {
+                v.strip_suffix("-ci").unwrap_or(v)
+            } else {
+                v
+            };
+            if !is_supported(version) {
                 warnings.push(format!(
                     ".NET libraries (System.Private.CoreLib) are {v}, \
-                    outside the supported range ({supported}). {note}"
+                    outside the supported range ({SUPPORTED}). {note}"
                 ));
             }
         } else if self.heap.kind.gc != Gc::None {
@@ -94,7 +86,7 @@ impl HeapSnapshot {
             && !is_supported(v)
         {
             warnings.push(format!(
-                "ASP.NET Core (Kestrel) {v} is outside the supported range ({supported}). \
+                "ASP.NET Core (Kestrel) {v} is outside the supported range ({SUPPORTED}). \
                 Connection and request results may be incomplete or incorrect."
             ));
         }
@@ -141,21 +133,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn supported_range_includes_every_patch() {
-        for patch in 0..=14 {
-            assert!(is_supported(&format!("10.0.{patch}")));
+    fn accepts_servicing_releases_without_a_patch_ceiling() {
+        for line in ["10.0", "11.0"] {
+            for patch in [0, 1, 14, 15, 16, 100] {
+                assert!(is_supported(&format!("{line}.{patch}")));
+            }
         }
-        assert_eq!(supported_range(), "10.0.0–10.0.14");
     }
 
     #[test]
     fn unsupported_and_prerelease_versions_are_not_included() {
         for version in [
-            "10.0.15",
-            "10.0.100",
             "10.1.1",
             "9.0.13",
-            "11.0.1",
+            "11.1.0",
+            "12.0.0",
+            "11.0.0-preview.1",
             "10.0.13-preview.1",
             "10.0.13-rc.1",
             "10.0.13.0",
@@ -176,7 +169,8 @@ mod tests {
         for (file, product) in [
             ("10.0.25.52411", "10.0.0"),
             ("10.0.1325.12345", "10.0.13"),
-            ("10.0.1426.52326", "10.0.14"),
+            ("10.0.1626.57004", "10.0.16"),
+            ("11.0.126.57004", "11.0.1"),
         ] {
             assert_eq!(product_version_file(file), Some(product.into()));
         }
@@ -185,8 +179,9 @@ mod tests {
             "10.0.0-rtm.25523.111+commit",
             "10.0.13+commit",
             "10.0.13-servicing.123+commit",
-            "10.0.14+commit",
-            "10.0.14-servicing.123+commit",
+            "10.0.16+commit",
+            "11.0.0-rtm.123+commit",
+            "11.0.1-servicing.123+commit",
             "10.0.12-dev",
         ] {
             assert!(is_supported(&product_version_info(version).unwrap()));
@@ -195,6 +190,7 @@ mod tests {
             "10.0.0-rc.2.25462.117+commit",
             "10.0.13-rc.1+commit",
             "10.0.14-preview.1+commit",
+            "11.0.0-rc.2+commit",
         ] {
             assert!(!is_supported(&product_version_info(version).unwrap()));
         }

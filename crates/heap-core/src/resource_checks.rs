@@ -218,35 +218,21 @@ impl HeapSnapshot {
             );
             let mut groups: BTreeMap<String, Group> = BTreeMap::new();
             for delegate in self
-                .objects(&self.types_with_field("_invocationCount"))
+                .objects(&self.types_with_field("_methodPtr"))
                 .into_iter()
                 .filter(|&o| self.graph.live[o] != 0)
             {
-                let Some(list) = self
-                    .target(delegate, "_invocationList")
-                    .filter(|&o| self.type_name(o) == "System.Object[]")
-                else {
+                let Some(list) = self.invocation_list(delegate).filter(|l| l.len() >= 16) else {
                     continue;
                 };
-                let Some(count) = self
-                    .integer(delegate, "_invocationCount")
-                    .filter(|&n| n >= 16)
-                    .map(|n| n as usize)
-                else {
-                    continue;
-                };
+                let count = list.len();
                 let group = groups.entry(self.holder(delegate)?).or_default();
                 group.delegates += 1;
                 group.entries += count;
                 group.largest = group.largest.max(count);
-                for item in self
-                    .elements(Some(list))
-                    .into_iter()
-                    .take(count.min(2000))
-                    .flatten()
-                {
+                for &item in list.iter().take(2000) {
                     let name = self
-                        .target(item, "_target")
+                        .target(item as usize, "_target")
                         .map(|o| short(&self.type_name(o)))
                         .unwrap_or("static method".into());
                     *group.targets.entry(name).or_default() += 1;

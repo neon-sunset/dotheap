@@ -260,7 +260,9 @@ fn discover(
     }
     let mut gc = GcState {
         uses_regions: regions_build,
-        ..GcState::default()
+        // The background build flag changed polarity in .NET 11.
+        background: variable("current_c_gc_state") != 0,
+        dynamic_adaptation: None,
     };
     if regions_build && minor >= 2 {
         let kinds = dump.u32(g + 24 + 35 * 8 + 4).unwrap_or(3).min(3) as usize;
@@ -336,7 +338,6 @@ fn discover(
     {
         gc.dynamic_adaptation = dump.u32(p).map(|v| v == 1);
     }
-    gc.background = dump.u8(variable("build_variant")).unwrap_or(0) & 2 == 0;
     if regions.is_empty() {
         return None;
     }

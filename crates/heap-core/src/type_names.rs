@@ -113,6 +113,7 @@ impl TypeNames {
         Self::new_with_progress(
             dump,
             free,
+            None,
             folders,
             method_tables,
             crate::progress::Progress::none(),
@@ -122,6 +123,7 @@ impl TypeNames {
     pub(crate) fn new_with_progress(
         dump: Arc<CoreDump>,
         free: u64,
+        descriptor: Option<&ContractDescriptor>,
         folders: &[PathBuf],
         method_tables: impl IntoIterator<Item = u64>,
         progress: crate::progress::Progress<'_>,
@@ -180,6 +182,7 @@ impl TypeNames {
             ranges.sort_by_key(|&(a, b)| std::cmp::Reverse(b - a));
         }
         let mut known: BTreeSet<_> = method_tables.into_iter().collect();
+        let mut names = HashMap::new();
         let count = known.len();
         for (i, mt) in known.clone().into_iter().enumerate() {
             progress.items(i, count);
@@ -191,6 +194,8 @@ impl TypeNames {
                     .filter(|&v| v != 0 && v & 1 == 0)
             {
                 known.insert(element);
+            } else if descriptor.is_some_and(|d| d.is_continuation(&dump, mt)) {
+                names.insert(mt, "System.Runtime.CompilerServices.Continuation".into());
             }
         }
         progress.report(1.0);
@@ -204,7 +209,7 @@ impl TypeNames {
                 image_bases,
                 module_names: HashMap::new(),
                 assemblies: HashMap::new(),
-                names: HashMap::new(),
+                names,
                 field_cache: HashMap::new(),
                 known: known.into_iter().collect(),
                 name_offset: None,
@@ -926,7 +931,9 @@ impl Resolver {
     fn loaded_modules(&self, d: &ContractDescriptor) -> Vec<u64> {
         let read = || {
             let domain = self.dump.u64(*d.globals.get("AppDomain")?)?;
-            let list = domain.checked_add(d.offset("AppDomain", "AssemblyList")?)?;
+            let direct = d.offset("AppDomain", "AssemblyList");
+            let list = domain
+                .checked_add(direct.or_else(|| d.offset("AppDomain", "DomainAssemblyList"))?)?;
             let mut remaining = self
                 .dump
                 .u32(list.checked_add(d.offset("ArrayListBase", "Count")?)?)?;
@@ -947,6 +954,14 @@ impl Resolver {
                         .dump
                         .u64(values + u64::from(k) * 8)
                         .filter(|&a| a != 0)
+                        // .NET 10 stores a DomainAssembly containing the Assembly pointer.
+                        .and_then(|a| {
+                            if direct.is_some() {
+                                Some(a)
+                            } else {
+                                self.dump.u64(a).filter(|&a| a != 0)
+                            }
+                        })
                         .and_then(|a| {
                             self.dump
                                 .u64(a.checked_add(d.offset("Assembly", "Module")?)?)

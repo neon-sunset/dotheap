@@ -42,25 +42,36 @@ impl HeapSnapshot {
 pub(crate) struct Method {
     pub name: String,
     pub short: String,
-    pub state: i64,
+    state: MethodState,
     pub awaited: Option<usize>,
     pub this: Option<usize>,
-    pub location: Option<String>,
+}
+
+enum MethodState {
+    Running(Option<i32>),
+    Await(i64, Option<String>),
+    Runtime(Option<i64>),
+    Unknown,
 }
 
 impl Method {
     pub fn position(&self) -> String {
-        match self.state {
-            -1 => ", running".into(),
-            state if state >= 0 => format!(
+        match &self.state {
+            MethodState::Running(_) => ", running".into(),
+            MethodState::Await(state, location) => format!(
                 " at await {state}{}",
-                self.location
+                location
                     .as_ref()
                     .map(|s| format!(" ({s})"))
                     .unwrap_or_default()
             ),
-            _ => String::new(),
+            MethodState::Runtime(Some(state)) => format!(" at runtime state {state}"),
+            MethodState::Runtime(None) | MethodState::Unknown => String::new(),
         }
+    }
+
+    pub fn awaiting_unknown(&self) -> bool {
+        matches!(self.state, MethodState::Runtime(_)) && self.awaited.is_none()
     }
 }
 
@@ -76,6 +87,7 @@ pub(crate) struct AsyncGraph<'a> {
     sync_waits: BTreeMap<usize, Vec<usize>>,
     pub sync_waiters: HashSet<usize>,
     queued: HashSet<usize>,
+    runtime_continuations: HashSet<usize>,
     flags: HashMap<usize, u32>,
     pub waiters_of: BTreeMap<usize, BTreeSet<usize>>,
     pub waits: BTreeMap<(String, String, String), (usize, bool)>,
@@ -410,18 +422,19 @@ impl AsyncGraph<'_> {
                     if let Some(method) = method {
                         kind = TaskNodeKind::Method;
                         title = method.short.clone();
-                        if method.state >= 0 {
+                        if let MethodState::Await(state, location) = &method.state {
                             details.push(format!(
-                                "await {}{}",
-                                method.state,
-                                method
-                                    .location
+                                "await {state}{}",
+                                location
                                     .as_ref()
                                     .map(|l| format!(", {l}"))
                                     .unwrap_or_default()
                             ));
                         }
-                        if method.state == -1 {
+                        if let MethodState::Runtime(Some(state)) = method.state {
+                            details.push(format!("runtime state {state}"));
+                        }
+                        if matches!(method.state, MethodState::Running(_)) {
                             details.push("running".into());
                             threads = objects
                                 .iter()
@@ -491,7 +504,8 @@ impl AsyncGraph<'_> {
                 resources,
                 this,
                 never_resumes: first.leaf.as_ref().is_some_and(|l| l.never),
-                running: kind == TaskNodeKind::Method && method.is_some_and(|m| m.state == -1),
+                running: kind == TaskNodeKind::Method
+                    && method.is_some_and(|m| matches!(m.state, MethodState::Running(_))),
                 queued: kind == TaskNodeKind::Method && queued,
                 threads,
                 children,
@@ -759,6 +773,7 @@ impl<'a> AsyncGraph<'a> {
                 .iter()
                 .map(|w| w.object)
                 .collect(),
+            runtime_continuations: HashSet::new(),
             flags: HashMap::new(),
             waiters_of: BTreeMap::new(),
             waits: BTreeMap::new(),
@@ -781,6 +796,7 @@ impl<'a> AsyncGraph<'a> {
             s.contains("+AsyncStateMachineBox`1<")
                 || s.contains("+DebugFinalizableAsyncStateMachineBox`1<")
         });
+        let runtime_tasks = snapshot.type_ids(|s| s.starts_with(tasks::RUNTIME_TASK));
         let mut continuations = Vec::new();
         let tasks: Vec<_> = snapshot
             .objects(&graph.task_types)
@@ -810,6 +826,16 @@ impl<'a> AsyncGraph<'a> {
             }
             if let Some(method) = method {
                 graph.methods.insert(task, method);
+            } else if runtime_tasks.contains(&snapshot.heap.type_ids[task]) {
+                if let Some(head) = snapshot.target(task, "m_stateObject") {
+                    if let Some(chain) = snapshot.continuation_chain(head) {
+                        graph.add_runtime_chain(task, chain, None)?;
+                    }
+                } else if let Some((frame, tid)) = snapshot.dispatched_frame(task)?
+                    && let Some(chain) = snapshot.continuation_chain(frame)
+                {
+                    graph.add_runtime_chain(task, chain, Some(tid))?;
+                }
             }
         }
         for object in snapshot.objects(&graph.pooled_types) {
@@ -820,15 +846,22 @@ impl<'a> AsyncGraph<'a> {
             let Some(source) = fields.iter().find(|f| f.field.name == "_valueTaskSource") else {
                 continue;
             };
-            if snapshot
-                .integer_field(
-                    source
-                        .children
-                        .iter()
-                        .find(|f| f.field.name == "_completed"),
-                )
-                .unwrap_or(0)
-                != 0
+            // .NET 11 removed ManualResetValueTaskSourceCore._completed.
+            if snapshot.integer_field(
+                machine
+                    .children
+                    .iter()
+                    .find(|f| f.field.name == "<>1__state"),
+            ) == Some(-2)
+                || snapshot
+                    .integer_field(
+                        source
+                            .children
+                            .iter()
+                            .find(|f| f.field.name == "_completed"),
+                    )
+                    .unwrap_or(0)
+                    != 0
             {
                 continue;
             }
@@ -858,27 +891,15 @@ impl<'a> AsyncGraph<'a> {
                     .dump
                     .u64(address)
                     .and_then(|v| snapshot.heap.object_at(v))
+                    // The source stores the whole runtime task as callback state.
+                    // Its innermost frame already awaits this source.
+                    && !runtime_tasks.contains(&snapshot.heap.type_ids[target])
                 {
                     continuations.push((object, target));
                 }
             }
         }
-        let awaits: Vec<_> = graph
-            .methods
-            .iter()
-            .filter_map(|(&object, method)| {
-                method
-                    .awaited
-                    .filter(|awaited| {
-                        graph.methods.contains_key(awaited)
-                            || graph.task_types.contains(&snapshot.heap.type_ids[*awaited])
-                    })
-                    .map(|awaited| (awaited, object))
-            })
-            .collect();
-        for (child, parent) in awaits {
-            graph.link(child, parent);
-        }
+        graph.link_awaits();
         for (task, continuation) in continuations {
             for waiter in graph.resolve(Some(continuation), 0) {
                 match waiter {
@@ -895,6 +916,79 @@ impl<'a> AsyncGraph<'a> {
             }
         }
         Ok(graph)
+    }
+
+    fn link_awaits(&mut self) {
+        let awaits: Vec<_> = self
+            .methods
+            .iter()
+            .filter_map(|(&object, method)| {
+                method
+                    .awaited
+                    .filter(|awaited| {
+                        self.methods.contains_key(awaited)
+                            || self
+                                .task_types
+                                .contains(&self.snapshot.heap.type_ids[*awaited])
+                    })
+                    .map(|awaited| (awaited, object))
+            })
+            .collect();
+        for (child, parent) in awaits {
+            self.link(child, parent);
+        }
+    }
+
+    fn add_runtime_chain(
+        &mut self,
+        task: usize,
+        chain: tasks::RuntimeChain,
+        mut running: Option<i32>,
+    ) -> Result<()> {
+        let snapshot = self.snapshot;
+        self.runtime_continuations.insert(chain.head);
+        if self.queued.contains(&chain.head) {
+            self.queued.insert(task);
+        }
+        let mut awaited = chain.awaited;
+        // The task represents the outermost call so Roslyn and promise continuations
+        // still link to it. Each additional frame gets its own object identity.
+        let mut frames = chain.frames.into_iter().peekable();
+        loop {
+            let frame = frames.next();
+            let (name, state, object) = if let Some(frame) = frame {
+                self.runtime_continuations.insert(frame);
+                (
+                    snapshot.runtime_frame_name(frame)?,
+                    snapshot.integer(frame, "State"),
+                    if frames.peek().is_some() { frame } else { task },
+                )
+            } else {
+                ("runtime async".into(), None, task)
+            };
+            let short = name.rsplit_once('.').map_or_else(
+                || name.clone(),
+                |(owner, method)| format!("{}.{method}", without_namespace(owner)),
+            );
+            self.methods.insert(
+                object,
+                Method {
+                    name,
+                    short,
+                    awaited,
+                    this: None,
+                    state: match running.take() {
+                        Some(tid) => MethodState::Running(Some(tid)),
+                        None => MethodState::Runtime(state),
+                    },
+                },
+            );
+            if object == task {
+                break;
+            }
+            awaited = Some(object);
+        }
+        Ok(())
     }
 
     fn link(&mut self, child: usize, parent: usize) {
@@ -925,10 +1019,9 @@ impl<'a> AsyncGraph<'a> {
         let mut result = Method {
             name: owner.clone() + &suffix,
             short: without_namespace(&owner) + &suffix,
-            state: -2,
+            state: MethodState::Unknown,
             awaited: None,
             this: None,
-            location: None,
         };
         let Some(machine) = fields.into_iter().find(|f| f.field.name == "StateMachine") else {
             return result;
@@ -952,7 +1045,7 @@ impl<'a> AsyncGraph<'a> {
         } else {
             machine.children
         };
-        result.state = snapshot
+        let state = snapshot
             .integer_field(fields.iter().find(|f| f.field.name == "<>1__state"))
             .unwrap_or(-2);
         result.this = fields
@@ -981,15 +1074,20 @@ impl<'a> AsyncGraph<'a> {
                         })
                 })
             });
-        if result.state >= 0 {
-            result.location = machine_type.and_then(|mt| {
-                snapshot
-                    .names
-                    .await_locations(mt)
-                    .get(&(result.state as i32))
-                    .cloned()
-            });
-        }
+        result.state = match state {
+            -1 => MethodState::Running(None),
+            0.. => MethodState::Await(
+                state,
+                machine_type.and_then(|mt| {
+                    snapshot
+                        .names
+                        .await_locations(mt)
+                        .get(&(state as i32))
+                        .cloned()
+                }),
+            ),
+            _ => MethodState::Unknown,
+        };
         result
     }
 
@@ -1117,6 +1215,7 @@ impl<'a> AsyncGraph<'a> {
                 let parent = parent as usize;
                 if snapshot.graph.live[parent] != snapshot.graph.live[object]
                     || excluding.contains(&parent)
+                    || self.runtime_continuations.contains(&parent)
                     || !seen.insert(parent)
                 {
                     continue;
@@ -1227,6 +1326,9 @@ impl<'a> AsyncGraph<'a> {
     pub fn thread_label(&self, object: usize) -> Result<String> {
         let snapshot = self.snapshot;
         let stacks = snapshot.thread_stacks()?;
+        if let Some(MethodState::Running(Some(tid))) = self.methods.get(&object).map(|m| &m.state) {
+            return Ok(stacks.label(*tid));
+        }
         for &source in snapshot.graph.sources_of.row(object) {
             if let RootKind::Stack { tid } = snapshot.graph.sources[source as usize].kind {
                 return Ok(stacks.label(tid));
@@ -1317,10 +1419,9 @@ mod tests {
         Method {
             name: name.into(),
             short: name.into(),
-            state: 0,
+            state: MethodState::Await(0, None),
             awaited,
             this: None,
-            location: None,
         }
     }
 
@@ -1385,6 +1486,36 @@ mod tests {
         assert_eq!(model.containing(2), Some((0, 0)));
         assert_eq!(model.awaiters().len(), 1);
         assert_eq!(graph.waiters_of[&2], BTreeSet::from([0, 1]));
+
+        let mixed = open("static-shared-chains.dmp");
+        let mut graph = AsyncGraph::new(&mixed).unwrap();
+        graph.methods.insert(0, method("Worker.Start", Some(1)));
+        graph.queued.insert(2);
+        graph
+            .add_runtime_chain(
+                1,
+                tasks::RuntimeChain {
+                    head: 2,
+                    frames: vec![3, 4, 5],
+                    awaited: Some(6),
+                },
+                None,
+            )
+            .unwrap();
+        graph.link_awaits();
+        let model = graph.model().unwrap();
+        assert_eq!(model.groups.len(), 1);
+        let tree = &model.groups[0].graphs[0];
+        assert_eq!(tree.queued_calls, 1);
+        assert_eq!(tree.calls, 4);
+        assert_eq!(
+            tasks::descendants(&tree.roots)
+                .map(|n| n.objects[0])
+                .collect::<Vec<_>>(),
+            [0, 1, 4, 3, 6]
+        );
+        assert_eq!(model.awaiters()[&6].object, 3);
+        assert_eq!(graph.waiters_of[&6], BTreeSet::from([3]));
 
         let snapshot = open("reference-array-dead.dmp");
         let mut graph = AsyncGraph::new(&snapshot).unwrap();

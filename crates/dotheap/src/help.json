@@ -217,14 +217,14 @@
       "usage": "<core>",
       "summary": "async call chains, awaited operations and shared waits",
       "options": [],
-      "details": "Shows unfinished async call graphs, including Task.WhenAll, WhenAny and\nTask.Run, what the innermost call awaits, and what owns that operation.\nShared waits, synchronous task waits, cycles and isolated waits are listed.\nThe dump contains no wait durations; matching PDBs can add await source lines."
+      "details": "Shows unfinished async call graphs, including Task.WhenAll, WhenAny and\nTask.Run, what the innermost call awaits, and what owns that operation.\nShared waits, synchronous task waits, cycles and isolated waits are listed.\nThe dump contains no wait durations. Matching PDBs can add await source\nlines for compiler-generated state machines."
     },
     {
       "name": "tasks",
       "usage": "<core> [<address>]",
       "summary": "async calls grouped by stack; an address selects a call or awaited object",
       "options": [],
-      "details": "Lists running, queued and waiting calls by async stack, with the number\nof awaited objects. An address selects a call or the object it awaits.\nThe result shows calls sharing that wait, their call tree, state-machine\nfields and paths from roots. Matching PDBs can add await source lines."
+      "details": "Lists running, queued and waiting calls by async stack, with the number\nof awaited objects. An address selects a call or the object it awaits.\nThe result shows calls sharing that wait, their call tree, saved state\nand paths from roots. Runtime async frames show JIT state numbers and\nsaved references. State machines can show await lines with matching PDBs."
     },
     {
       "name": "arraypool",

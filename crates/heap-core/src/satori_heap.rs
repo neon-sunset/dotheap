@@ -41,19 +41,38 @@ struct Layout {
     count: u64,
     pinned: u64,
 }
+const GEN0: Layout = Layout {
+    name: "Satori since 9df7b3d86e4 (2026-10-15)",
+    used: 88,
+    committed: 96,
+    trackers: 120,
+    prev: 144,
+    next: 152,
+    queue: 160,
+    occupancy: 168,
+    count: 220,
+    pinned: 228,
+};
+const BUDGET: Layout = Layout {
+    name: "Satori with allocation budgets (3ae6f8dd085 / 5a82f18981e)",
+    count: 232,
+    pinned: 240,
+    ..GEN0
+};
+const LOCAL_BITMAP: Layout = Layout {
+    name: "Satori with thread-local bitmaps (912025bc34a / dbe3b1640f4)",
+    count: 240,
+    pinned: 252,
+    ..GEN0
+};
+const SWEPT: Layout = Layout {
+    name: "Satori with swept occupancy (96db10d54cd)",
+    count: 248,
+    pinned: 260,
+    ..GEN0
+};
 const LAYOUTS: &[Layout] = &[
-    Layout {
-        name: "Satori since 9df7b3d86e4 (2026-10-15)",
-        used: 88,
-        committed: 96,
-        trackers: 120,
-        prev: 144,
-        next: 152,
-        queue: 160,
-        occupancy: 168,
-        count: 220,
-        pinned: 228,
-    },
+    GEN0,
     Layout {
         name: "Satori from 3ed9d3c8680 through dc9a20118d2",
         used: 80,
@@ -91,7 +110,8 @@ pub(crate) fn find(
     dump: &CoreDump,
     runtime: Option<&RuntimeInfo>,
 ) -> Result<Option<HeapDiscovery>> {
-    let (pages, starts, mismatches) = find_pages(dump);
+    let mut free = Vec::new();
+    let (pages, starts, mismatches, bitmap) = find_pages(dump, &mut free);
     dump.check()?;
     if pages.is_empty() {
         return Ok(None);
@@ -127,15 +147,18 @@ pub(crate) fn find(
                 .join(" and ")
         )));
     }
-    let l = tied[0].0;
+    let mut l = tied[0].0;
+    if l.count == GEN0.count {
+        l = region_tail(dump, &starts, bitmap)?;
+    }
     let mut regions: Vec<_> = starts
         .iter()
         .enumerate()
         .map(|(i, &r)| read_region(dump, r, i, l))
         .collect();
     assign_allocating_threads(dump, runtime, &mut regions);
-    let mut finalization = finalization_queue(dump, &pages);
-    classify_gc_storage(dump, &pages, &mut regions, &finalization, l);
+    let mut finalization = finalization_queue(dump, &pages, if bitmap { 128 } else { 64 });
+    classify_gc_storage(dump, &pages, &mut regions, &finalization, l, bitmap);
     for r in regions.iter().filter(|r| !r.immortal) {
         let mut chunk = dump.u64(r.start + l.trackers).unwrap_or(0);
         let mut seen = HashSet::new();
@@ -167,6 +190,7 @@ pub(crate) fn find(
                 .unwrap_or(0);
         }
     }
+    regions.append(&mut free);
     Ok(Some(HeapDiscovery {
         pages,
         regions,
@@ -190,6 +214,7 @@ fn classify_gc_storage(
     regions: &mut [Region],
     finalization: &[FinalizationQueue],
     layout: &Layout,
+    bitmap: bool,
 ) {
     let mut heads = Vec::new();
     for r in regions.iter_mut() {
@@ -211,7 +236,30 @@ fn classify_gc_storage(
     if let Some(heap) = pages.first().and_then(|p| dump.u64(p.start + 32))
         && dump.u64(heap) == Some(heap)
     {
-        heads.extend(allocator_work_chunk_heads(dump, heap));
+        if bitmap {
+            // The bitmap allocator replaced nine free queues with a single cache.
+            if let Some(list) = heap.checked_add(8).and_then(|p| dump.u64(p))
+                && let Some(count) = shard_count(dump, list, 128, 128)
+            {
+                for i in 0..count {
+                    heads.extend(dump.u64(list + 128 + i * 128));
+                }
+                // AllocOnHeap places the sharded work list in a dedicated GC region.
+                if let Some(r) = regions.iter_mut().find(|r| {
+                    r.generation < 0
+                        && r.queue == "(in no queue)"
+                        && r.object_start <= list
+                        && list + 128 + count * 128 <= r.alloc_start
+                        && r.alloc_start <= r.used
+                        && r.used <= r.committed
+                        && r.committed <= r.end
+                }) {
+                    r.gc_storage = Some("allocator metadata".into());
+                }
+            }
+        } else {
+            heads.extend(allocator_work_chunk_heads(dump, heap));
+        }
     }
     let work_regions: HashMap<_, _> = regions
         .iter()
@@ -302,7 +350,8 @@ fn shard_count(dump: &CoreDump, address: u64, alignment: u64, stride: u64) -> Op
     Some(count)
 }
 
-fn find_pages(dump: &CoreDump) -> (Vec<Page>, Vec<u64>, usize) {
+fn find_pages(dump: &CoreDump, free: &mut Vec<Region>) -> (Vec<Page>, Vec<u64>, usize, bool) {
+    let mut bitmap = false;
     let (mut pages, mut starts, mut mismatches) = (Vec::<Page>::new(), Vec::new(), 0);
     for s in &dump.segments {
         let Some(mut a) = align_up(s.address, PAGE_GRANULE) else {
@@ -327,7 +376,9 @@ fn find_pages(dump: &CoreDump) -> (Vec<Page>, Vec<u64>, usize) {
                 {
                     pages.push(Page { start: a, end });
                     if let Some(bytes) = dump.bytes(map, granules) {
-                        for i in ((first - a) >> 21) as usize..granules {
+                        let first_index = ((first - a) >> 21) as usize;
+                        bitmap |= read_free_bitmap(dump, a, first, map, &bytes, free);
+                        for i in first_index..granules {
                             if bytes[i] == 1 {
                                 let r = a + ((i as u64) << 21);
                                 if dump.u64(r + 32) != Some(a) {
@@ -345,7 +396,110 @@ fn find_pages(dump: &CoreDump) -> (Vec<Page>, Vec<u64>, usize) {
             a = next;
         }
     }
-    (pages, starts, mismatches)
+    (pages, starts, mismatches, bitmap)
+}
+
+fn read_free_bitmap(
+    dump: &CoreDump,
+    page: u64,
+    first: u64,
+    map: u64,
+    regions: &[u8],
+    free: &mut Vec<Region>,
+) -> bool {
+    // SatoriPage stores the free and warm bitmaps directly after the region map.
+    let n = regions.len() as u64;
+    let bits = map + n;
+    if first - bits < n + n / 4
+        || dump.u64(page + 64) != Some(bits)
+        || dump.u64(page + 72) != Some(bits + n / 8)
+        || dump.u64(page + 80) != Some(bits + n / 4)
+    {
+        return false;
+    }
+    let (Some(bitmap), Some(commits)) = (
+        dump.bytes(bits, regions.len() / 8),
+        dump.bytes(bits + n / 4, regions.len()),
+    ) else {
+        return true;
+    };
+    for i in ((first - page) >> 21) as usize..regions.len() {
+        // Free granules have no header. Their commitment is in 32 KiB units.
+        if regions[i] == 0 && bitmap[i / 8] & (1 << (i % 8)) != 0 && (1..=64).contains(&commits[i])
+        {
+            let start = page + (i as u64) * GRANULE;
+            free.push(Region {
+                start,
+                end: start + GRANULE,
+                object_start: start,
+                generation: -1,
+                generation_name: "none".into(),
+                queue: "Allocator bitmap".into(),
+                gc_heap: -1,
+                used: start,
+                committed: start + ((commits[i] as u64) << 15),
+                ..Region::default()
+            });
+        }
+    }
+    true
+}
+
+// The page bitmap was introduced after m_localBitmap. Adding m_sweptOccupancy
+// moved the in-region m_maxParseableEnd to the old m_unusableInPrefix slot.
+fn region_tail(dump: &CoreDump, starts: &[u64], bitmap: bool) -> Result<&'static Layout> {
+    if bitmap {
+        let mut shifted = 0;
+        for &r in starts {
+            let range = r + FIRST_OBJECT..=dump.u64(r + 24).unwrap_or(0);
+            if dump.u64(r + 200).is_some_and(|v| range.contains(&v)) {
+                shifted += 1;
+            } else if dump.u64(r + 192).is_some_and(|v| range.contains(&v)) {
+                shifted -= 1;
+            }
+        }
+        if shifted != 0 {
+            return Ok(if shifted > 0 { &SWEPT } else { &LOCAL_BITMAP });
+        }
+    }
+
+    let candidates: &[&Layout] = if bitmap {
+        &[&LOCAL_BITMAP, &SWEPT]
+    } else {
+        &[&GEN0, &BUDGET, &LOCAL_BITMAP]
+    };
+    let score = |l: &Layout| {
+        starts
+            .iter()
+            .map(|&r| {
+                let count = dump.u32(r + l.count).unwrap_or(0);
+                let flags = dump.u64(r + l.pinned).unwrap_or(0);
+                let occupied = dump.u64(r + l.occupancy).unwrap_or(0);
+                // Eight consecutive bools start with m_hasPinnedObjects and m_hasFinalizables.
+                let valid = flags & !0x0101_0101_0101_0101 == 0 && (count as u64) * 24 <= occupied;
+                let tracked = dump.u64(r + l.trackers).is_some_and(|p| p != 0);
+                usize::from(valid)
+                    + usize::from(valid && count > 0)
+                    + usize::from(valid && tracked && flags & 0x100 != 0)
+            })
+            .sum::<usize>()
+    };
+    let scores: Vec<_> = candidates.iter().map(|&l| (l, score(l))).collect();
+    let best = scores.iter().map(|(_, s)| *s).max().unwrap();
+    let mut tied = scores.into_iter().filter(|(_, s)| *s == best);
+    let (layout, _) = tied.next().unwrap();
+    for (other, _) in tied {
+        if starts.iter().any(|&r| {
+            dump.u32(r + layout.count) != dump.u32(r + other.count)
+                || dump.u8(r + layout.pinned) != dump.u8(r + other.pinned)
+        }) {
+            return Err(Error(format!(
+                "ambiguous Satori region layout: {} and {} disagree on object counts or pinned flags",
+                layout.name, other.name
+            )));
+        }
+    }
+    Ok(layout)
 }
 
 fn score(dump: &CoreDump, r: u64, l: &Layout, starts: &[u64]) -> usize {
@@ -372,7 +526,9 @@ fn score(dump: &CoreDump, r: u64, l: &Layout, starts: &[u64]) -> usize {
     if let Some(q) = dump.u64(r + l.queue)
         && (q == 0
             || (q & 7 == 0
-                && starts.binary_search(&(q & !(GRANULE - 1))).is_err()
+                && (starts.binary_search(&(q & !(GRANULE - 1))).is_err()
+                    || (q & (GRANULE - 1)) >= FIRST_OBJECT
+                        && dump.u32((q & !(GRANULE - 1)) + 16) == Some(u32::MAX))
                 && dump
                     .u32(q)
                     .is_some_and(|k| (k as usize) < QUEUE_KINDS.len())))
@@ -490,7 +646,7 @@ pub(crate) fn assign_allocating_threads(
     }
 }
 
-fn finalization_queue(dump: &CoreDump, pages: &[Page]) -> Vec<FinalizationQueue> {
+fn finalization_queue(dump: &CoreDump, pages: &[Page], alignment: u64) -> Vec<FinalizationQueue> {
     let Some(heap) = pages
         .first()
         .and_then(|p| dump.u64(p.start + 32))
@@ -501,15 +657,18 @@ fn finalization_queue(dump: &CoreDump, pages: &[Page]) -> Vec<FinalizationQueue>
     let Some(limit) = heap.checked_add(0x10000) else {
         return vec![];
     };
-    for q in (heap..limit).step_by(64) {
-        if q.checked_add(152).and_then(|p| dump.u64(p)) != Some(heap) {
+    for q in (heap..limit).step_by(alignment as usize) {
+        let Some(header) = q.checked_add(2 * alignment) else {
+            break;
+        };
+        if header.checked_add(24).and_then(|p| dump.u64(p)) != Some(heap) {
             continue;
         }
         let (Some(enqueue), Some(dequeue), Some(mask), Some(data)) = (
             dump.u64(q),
-            dump.u64(q + 64),
-            dump.u64(q + 128),
-            dump.u64(q + 144),
+            dump.u64(q + alignment),
+            dump.u64(header),
+            dump.u64(header + 16),
         ) else {
             continue;
         };
@@ -556,13 +715,18 @@ pub(crate) fn verify_links(
     if heap.kind.gc != Gc::Satori {
         return;
     }
-    let Some(layout) = LAYOUTS.iter().find(|l| l.name == heap.kind.layout) else {
+    let Some(layout) = LAYOUTS
+        .iter()
+        .chain([&BUDGET, &LOCAL_BITMAP, &SWEPT])
+        .find(|l| l.name == heap.kind.layout)
+    else {
         return;
     };
     let dump = &heap.dump;
-    let starts: HashSet<_> = heap.regions.iter().map(|r| r.start).collect();
+    let headers = heap.regions.iter().filter(|r| r.header_bytes() != 0);
+    let starts: HashSet<_> = headers.clone().map(|r| r.start).collect();
     let mut visited = HashSet::new();
-    for region in &heap.regions {
+    for region in headers.clone() {
         if dump.u64(region.start + layout.queue) == Some(0) {
             continue;
         }
@@ -585,7 +749,7 @@ pub(crate) fn verify_links(
             );
         }
     }
-    for region in &heap.regions {
+    for region in headers {
         let at = region.start;
         let Some(queue) = dump.u64(at + layout.queue) else {
             result.issue(

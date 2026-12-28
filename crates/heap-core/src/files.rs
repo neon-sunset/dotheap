@@ -382,8 +382,8 @@ impl HeapSnapshot {
                 },
                 r#async: self
                     .integer(handle, "<IsAsync>k__BackingField")
-                    .unwrap_or(0)
-                    != 0,
+                    .or_else(|| self.integer(handle, "_isAsync"))
+                    == Some(1),
                 stream: stream.map(|s| s.object),
                 access: stream.and_then(|s| s.access.clone()),
                 position: stream.and_then(|s| s.position),

@@ -192,7 +192,7 @@ pub fn tasks(c: &Context<'_>) -> Result<Value> {
         .and_then(|i| model.containing(i))
         .ok_or_else(|| {
             Error(format!(
-                "{} is not in a task graph (a box of a waiting async method, a task, \
+                "{} is not in a task graph (an async call, a task, \
                  what a call awaits, or its channel or semaphore); see dotheap tasks {}",
                 hex(a),
                 c.core_word()

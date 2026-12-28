@@ -34,7 +34,7 @@ struct TasksView: View {
         let sharedAll = model.groups.filter(\.isShared)
         return VStack(alignment: .leading, spacing: 10) {
             Text("Tasks").font(.title2.weight(.semibold))
-            Text("Each row groups unfinished calls with the same async stack, from the outermost call to the innermost running or awaited operation. Shared waits (several tasks awaiting one object) appear before tasks with separate waits. Expand a row to see each awaited object, then select a call to inspect its state-machine fields and paths from roots.")
+            Text("Each row groups unfinished calls with the same async stack, from the outermost call to the innermost running or awaited operation. Shared waits (several tasks awaiting one object) appear before tasks with separate waits. Expand a row to see each awaited object, then select a call to inspect its saved state and paths from roots.")
                 .foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
             MetricRow {
                 Metric(title: "Tasks", value: model.groups.reduce(0) { $0 + $1.outermostCalls }.formatted(), detail: "\(model.groups.count.formatted()) async stacks")
@@ -389,7 +389,7 @@ private struct TaskNodeDetail: View {
                 Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 4) {
                     switch node.kind {
                     case .method:
-                        link("Box", object)
+                        link("Call object", object)
                         if node.running, index < node.threads.count { GridRow { Text("Runs on").foregroundStyle(.secondary); Text(node.threads[index]) } }
                         Computed(snapshot, key: "state fields \(object)", label: "Reading the fields", compute: { try $0.stateMachineFields(ofBox: object) }) { fields in
                         ForEach(Array(fields.enumerated()), id: \.offset) { _, f in

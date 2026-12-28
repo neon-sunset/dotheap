@@ -186,6 +186,12 @@ jobs:
       - run: scripts/check-demo.sh bin/dotheap demo.dmp ${{ matrix.gc == 'satori' && 'Satori' || 'CoreCLR' }}
       - run: python3 scripts/check-while-running.py running.dmp.zst
       - run: mkdir running && cd running && ../scripts/check-demo.sh ../bin/dotheap ../running.dmp.zst ${{ matrix.gc == 'satori' && 'Satori' || 'CoreCLR' }}
+      - if: matrix.gc == 'workstation'
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+      - if: matrix.gc == 'workstation'
+        run: python3 Tests/RuntimeAsync/check.py bin/dotheap
       - if: failure()
         run: zstd -q -f -T0 demo.dmp -o demo.dmp.zst
       - if: failure()

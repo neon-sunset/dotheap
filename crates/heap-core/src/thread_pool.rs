@@ -1,4 +1,9 @@
-use crate::{Result, analysis::HeapSnapshot, tasks::async_method, type_names::without_namespaces};
+use crate::{
+    Result,
+    analysis::HeapSnapshot,
+    tasks::{self, async_method},
+    type_names::without_namespaces,
+};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, sync::Arc};
 
@@ -86,6 +91,18 @@ impl HeapSnapshot {
             } else {
                 format!("{owner}.{method}")
             });
+        }
+        let task = if name.starts_with(tasks::RUNTIME_TASK) {
+            Some(object)
+        } else if name == tasks::TASK_CONTINUATION {
+            self.target(object, "RuntimeAsyncTask")
+        } else {
+            None
+        };
+        if let Some(chain) = task.and_then(|t| self.runtime_chain(t))
+            && let Some(&frame) = chain.frames.first()
+        {
+            return self.runtime_frame_name(frame);
         }
         for field in ["_callback", "m_action"] {
             if let Some(delegate) = self.target(object, field)

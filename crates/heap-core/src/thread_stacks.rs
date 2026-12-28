@@ -105,7 +105,9 @@ impl ThreadStacks {
         let mut runtime_threads = HashMap::new();
         if let Some(runtime) = &s.runtime
             && let Some(d) = &runtime.descriptor
-            && let Some(handle_field) = d.offset("Thread", "GCHandle")
+            && let Some(handle_field) = d
+                .offset("Thread", "ExposedObject")
+                .or_else(|| d.offset("Thread", "GCHandle"))
         {
             for (thread, os_id) in runtime.threads(dump) {
                 if os_id <= 0 {

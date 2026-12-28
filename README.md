@@ -7,12 +7,12 @@ Dotheap is authored entirely with AI tools. Yelling at digital spirits is all yo
 
 #### Disclaimer 2
 This tool can and will sometimes produce inaccurate numbers.  
-A lot of its heuristics are tied to specific implementation details of .NET's standard library, GC internals and Roslyn's async state machine layout. Some features are speculative estimations. Providing a _useful_ diagnostic is more important than being absolutely accurate.
+A lot of its heuristics are tied to specific implementation details of .NET's standard library, GC internals and the layout of Roslyn state machines and runtime async continuations. Some features are speculative estimations. Providing a _useful_ diagnostic is more important than being absolutely accurate.
 
 ## Description
 
 So what is Dotheap?
-Dotheap is a mixed-mode (managed + native) heap snapshot analysis tool for .NET 10 applications which supports both standard (WKS/SVR) and [Satori](https://github.com/VSadov/Satori) GC families.
+Dotheap is a mixed-mode (managed + native) heap snapshot analysis tool for .NET 10 and 11 applications. It supports standard (WKS/SVR) and [Satori](https://github.com/VSadov/Satori) GC families.
 
 ![Memory ownership, async calls and ArrayPool findings in the demo application](docs/screenshots/overview.png)
 
@@ -192,17 +192,18 @@ resource limits and cleanup behaviour.
 | Dump format | Architectures | Managed heaps |
 |---|---|---|
 | Linux ELF core | x64, arm64 | Satori; stock CoreCLR workstation and server GC with regions |
-| macOS Mach-O core | arm64 | Satori; stock CoreCLR workstation and server GC with segments |
+| macOS Mach-O core | arm64 | Satori; stock CoreCLR workstation and server GC with segments or regions |
 
 Use a full dump from `dotheap dump`, `dotnet-dump collect --type Full`, a kernel core or `gcore`.
 The analysis host can differ from the dump's platform: for example, read a Linux dump on macOS.
 The Windows CLI also reads these formats; Windows minidumps are not supported.
 
-.NET and ASP.NET Core **10.0.0–10.0.14** are supported, including intermediate patch releases.
-Versions outside this range open with warnings in the CLI and Viewer. The summary identifies the
-runtime, .NET libraries and ASP.NET Core versions. [versions.rs](crates/heap-core/src/versions.rs)
-defines the range; [Development](docs/development.md#net-version-compatibility) records the source
-checks and dump tests behind it.
+Dotheap supports .NET and ASP.NET Core **10.0.x and 11.0.x**. Servicing releases have no patch
+ceiling. Other release lines, previews and release candidates open with warnings in the CLI and
+Viewer. The summary identifies the runtime, .NET libraries and ASP.NET Core versions.
+[versions.rs](crates/heap-core/src/versions.rs) defines the supported releases.
+[Development](docs/development.md#net-version-compatibility) records the source checks and
+dump tests behind them.
 
 Satori heap layouts are selected by structural checks against region headers, rather than a
 runtime-version allowlist. An ambiguous or unsupported layout stops analysis. The summary reports
@@ -289,7 +290,9 @@ and detailed views. See the [analysis reference](docs/analysis.md) for interpret
 | `finalizable` | Registered, suppressed, resurrected, pending and dead objects of finalizable types. |
 
 Findings identify evidence to inspect. A high count or an unreferenced allocation alone does not
-prove a leak. Async analysis targets the .NET 10 state-machine model, not .NET 11 runtime async.
+prove a leak. Async analysis follows both Roslyn state machines and .NET 11 runtime async
+continuations, including chains that mix the two. [Runtime frames](docs/analysis.md#async-calls-threads-and-locks)
+show the JIT state and saved references when available.
 
 ## macOS viewer
 

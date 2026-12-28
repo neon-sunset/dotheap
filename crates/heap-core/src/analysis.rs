@@ -21,7 +21,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
-const CACHE_FORMAT: &str = "rust-12";
+const CACHE_FORMAT: &str = "rust-13";
 
 pub fn convert_dump(
     source: &Path,
@@ -424,6 +424,7 @@ impl HeapSnapshot {
         let names = Arc::new(TypeNames::new_with_progress(
             dump.clone(),
             heap.free_method_table,
+            runtime.as_ref().and_then(|r| r.descriptor.as_ref()),
             &dll_folders,
             heap.types.iter().map(|t| t.address),
             types.portion(0.0, 0.1),

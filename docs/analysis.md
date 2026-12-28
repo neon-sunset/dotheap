@@ -12,9 +12,11 @@ these slots. A missing or invalid descriptor stops analysis with an error that n
 
 Roots include strong and pinned GC handles, thread statics, objects in the NonGC heap (Satori's
 immortal regions), and possible object pointers in registers and stacks above the stack pointer.
-Stack and register scanning is conservative: stale pointers can overestimate live counts. Weak
-handles and stacks of exited threads are excluded. Dependent handles add an edge from the primary
-object to the secondary.
+Dotheap scans stacks and registers conservatively. A stale pointer can keep a dead object in
+the live graph. It can also reduce an owner's retained size. For example, a stack word pointing
+at a dictionary's internal table gives the table a path to a root that bypasses the dictionary.
+Dotheap excludes weak handles and stacks of exited threads. Dependent handles add an edge from
+the primary object to the secondary.
 
 Native code keeps managed objects alive through GC handles. An ordinary native word equal to an
 object address is not a managed reference. `--native-roots` optionally treats words in writable
@@ -173,14 +175,28 @@ resume. A matching thread stack identifies the executing thread when available. 
 calls waiting on each other. When only waiting calls retain an awaited operation, no other detected
 owner can complete it. Unreachable waiting calls have been abandoned. A dump has no wait timestamps;
 compare counts and ownership, not inferred ages. Portable PDB async stepping data and sequence
-points provide await source lines. This analysis uses the .NET 10 state-machine model, not .NET 11
-runtime async.
+points provide await source lines for Roslyn state machines.
+
+For [.NET 11 runtime async](https://learn.microsoft.com/dotnet/csharp/asynchronous-programming/runtime-async),
+Dotheap follows the runtime task's `m_stateObject` through the continuation list. The first
+continuation can identify an awaited task or ValueTask source. The remaining frames point from
+callee to caller. The outermost frame represents the task in a chain that may also include
+Roslyn state machines. During dispatch, a matching task, resume stub and method on the same
+thread can identify a running call.
+
+The diagnostic instruction pointer in `AsyncResumeInfo` identifies the suspended method when
+the dump includes its code map. The JIT state number is specific to that compiled method.
+Dotheap reports saved references by their GC slot offsets. Runtime frames lack the named
+Roslyn fields and await sequence points used for source lines. Inlined calls can disappear,
+and a custom awaiter can leave the awaited operation unknown.
 
 `blocked` groups synchronous waits (`Task.Wait`, `GetResult`, `Monitor.Wait`) by their first
 application frame. It reads global and worker-local thread-pool queues and counts busy, blocked
 and idle workers. Queued work with no idle workers and some blocked workers can indicate starvation.
 
-`locks` reads thin-lock headers, sync blocks (`AwareLock`) and `System.Threading.Lock`. A likely
+`locks` reads thin-lock headers, sync blocks and `System.Threading.Lock`. An inflated monitor
+uses an `AwareLock` on .NET 10. On .NET 11 its sync block can hold a handle to a managed lock,
+which Dotheap attributes to the original object. A likely
 waiter has a lock-enter frame and a stack word pointing to a lock another thread holds. Wait
 chains can expose deadlocks, but frames and waiters are inferred; inspect the evidence before
 concluding that a deadlock is present.
@@ -268,8 +284,10 @@ exceptions from one site can indicate frequent throwing; live ones still have an
 an unobserved faulted task raises `TaskScheduler.UnobservedTaskException`.
 
 `connections` reads Kestrel request stages and HTTP/2 streams, HttpClient requests and pool queues,
-and `SocketAsyncEngine` queues. It reports incoming requests by stage, outgoing requests awaiting
-responses or connections, and socket completions queued for workers. `network` also lists sockets,
+and `SocketAsyncEngine` queues. On .NET 11 it counts the socket events in each tree queued
+to the thread pool and excludes idle events in the engine's pool. It reports incoming requests
+by stage, outgoing requests awaiting responses or connections, and socket completions queued
+for workers. `network` also lists sockets,
 endpoints, `SafeSocketHandle` descriptors and pending `SocketAsyncContext` operations. Pools belong
 to one handler, host, connection kind and proxy. Separate handlers can create separate pools for
 the same host; queued requests can mean connections are opening, busy or at a limit.
@@ -286,8 +304,9 @@ descriptor (`DotNetRuntimeContractDescriptor`). The descriptor supplies runtime 
 globals, but no Satori page or region layout.
 
 For stock CoreCLR, `GcDacVars` supplies heaps, generation tables and field offsets for `gc_heap`
-and `generation`. Each generation's `start_segment` list supplies regions, or segments on macOS.
-The macOS ephemeral segment is split at gen1 and gen0 allocation starts. Unused thread and
+and `generation`. Each generation's `start_segment` list supplies regions or segments according
+to the runtime's build flags. For segment heaps, Dotheap splits the ephemeral segment at gen1
+and gen0 allocation starts. Unused thread and
 generation allocation contexts are skipped; thread contexts come from the cDAC thread list.
 Object counts have been compared with SOS `dumpheap` on test dumps.
 
@@ -305,18 +324,29 @@ missing from the dump, Dotheap needs matching files supplied through `--dlls` to
 [satori_heap.rs](../crates/heap-core/src/satori_heap.rs) defines these layouts for
 [Satori](https://github.com/VSadov/Satori):
 
-| Layout | Change |
-|---|---|
-| Since 9df7b3d86e4 (2026-10-15) | Allocation-zeroing and gen0 fields moved the used, committed, finalization, queue, occupancy, object-count and pinned fields. |
-| 3ed9d3c8680 through dc9a20118d2 | `m_nonEmptyFreeLists` shifted the queue, occupancy, object-count and pinned fields by eight bytes. |
-| Before 3ed9d3c8680 | Original supported region layout. |
+| First change on `10.0-based` / `main` | Region header changes | Object count / pinned offsets |
+|---|---|---|
+| Before 3ed9d3c8680 | Original supported layout | +168 / +176 |
+| 3ed9d3c8680 | `m_nonEmptyFreeLists` shifted links, queue and occupancy | +176 / +184 |
+| 9df7b3d86e4 / 73e3beab1e5 | Allocation zeroing and gen0 fields shifted used, committed, finalization, links, queue and occupancy | +220 / +228 |
+| 3ae6f8dd085 / 5a82f18981e | Allocation budgets | +232 / +240 |
+| 912025bc34a / dbe3b1640f4 | Thread-local bitmap and movable count | +240 / +252 |
+| 96db10d54cd on `main`, also in `10.0.17-satori.52135470794.1` | Swept occupancy | +248 / +260 |
 
-Each layout is checked against every region header. `m_prev` and `m_next` must be null or region
-starts; queue pointers must be null or have a known kind; `m_used`, `m_committed` and `m_occupancy`
-must fit the region. The selected layout must pass at least half the checks and more than any
-other layout. A tie or insufficient matches stops analysis. A partially updated header can fail
-without disqualifying an otherwise matching layout. Runtime versions, build IDs and commit strings
-do not select the layout. The summary reports the choice and check count.
+Dotheap checks each region's bounds, links and queue. The selected layout must pass at least
+half those checks and more than any other layout with different offsets for these fields.
+Later layouts share these offsets. Dotheap distinguishes them by the page bitmaps, the location
+of `m_maxParseableEnd`, counts relative to occupancy, and the flags for pinned and finalizable
+objects. A tie that would change the reported values stops analysis. Runtime versions, build IDs
+and commit strings do not select a layout. Older builds clear `m_hasPinnedObjects` during
+sweeping, so a clear flag does not rule out pinned arrays.
+
+Since d598a5612f1 / 80026abc48b, free granules can be recorded in a page bitmap without a region
+header. Dotheap includes those with nonzero commitment as free 2 MiB ranges under `Allocator bitmap`,
+using each granule's commitment in 32 KiB units. These layouts also place the work list at
+allocator offset +8 and use 128-byte spacing between the finalizer queue counters. On builds
+that store allocator data in the heap (742672554b7 on `main`), the region containing the work
+list counts as GC storage.
 
 The reader also depends on 1 GiB page alignment; page fields `m_end` at +8 and `m_firstRegion` at
 +24; the region map at +56, with one byte per 2 MiB granule; region fields from `m_ownerThreadTag`

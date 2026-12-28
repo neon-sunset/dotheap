@@ -402,7 +402,10 @@ fn verify_method_table(
         return;
     }
     let generic_or_array = mt.flags & 0x30 != 0 || mt.flags & 0x000c_0000 == 0x0008_0000;
-    if back != 0 && back & 7 == 0 && generic_or_array {
+    if back != 0
+        && back & 7 == 0
+        && (generic_or_array || descriptor.is_some_and(|d| d.is_continuation(dump, mt.address)))
+    {
         let Some(canonical_class) = ee_class(dump, back, class_offset, result) else {
             return;
         };
@@ -606,11 +609,11 @@ fn verify_threads(
     descriptor: Option<&ContractDescriptor>,
     result: &mut HeapVerification,
 ) {
-    let Some((store_address, first, next)) = descriptor.and_then(|d| {
+    let Some((store_address, first, (embedded, next))) = descriptor.and_then(|d| {
         Some((
             *d.globals.get("ThreadStore")?,
             d.offset("ThreadStore", "FirstThreadLink")?,
-            d.offset("Thread", "LinkNext")?,
+            d.thread_link_offsets()?,
         ))
     }) else {
         result
@@ -629,7 +632,7 @@ fn verify_threads(
         if link == 0 {
             break;
         }
-        if link & 7 != 0 || link < next || !seen.insert(link) {
+        if link & 7 != 0 || link < embedded || link > u64::MAX - next || !seen.insert(link) {
             result.issue(
                 VerificationKind::Invalid,
                 "Thread.LinkNext",
@@ -651,6 +654,6 @@ fn verify_threads(
             );
             break;
         }
-        at = link;
+        at = link + next;
     }
 }
