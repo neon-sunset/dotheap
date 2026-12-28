@@ -811,3 +811,53 @@ fn ownership_roots_include_native_references_after_reopening_the_cache() {
         expected = Some(rows);
     }
 }
+
+#[test]
+fn bin_heads_do_not_root_the_preceding_allocation() {
+    use crate::core_dump::{Layout, Platform, Segment};
+    let mut graph = NativeGraphData {
+        chunks: vec![
+            Chunk {
+                start: 0x1000,
+                size: 64,
+                state: ChunkState::InUse,
+            },
+            Chunk {
+                start: 0x1040,
+                size: 64,
+                state: ChunkState::Free,
+            },
+        ],
+        ..Default::default()
+    };
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let mut data = [0u8; 256];
+    for offset in [0x50, 0x58] {
+        data[offset..offset + 8].copy_from_slice(&0x1080u64.to_le_bytes());
+    }
+    std::fs::write(file.path(), data).unwrap();
+    let layout = Layout {
+        platform: Platform::LinuxX64,
+        segments: vec![Segment {
+            address: 0x1000,
+            size: 256,
+            file_offset: 0,
+            writable: true,
+            executable: false,
+        }],
+        files: vec![],
+        threads: vec![],
+        exited_thread_stacks: Default::default(),
+        shared_cache_ranges: vec![],
+        residency: None,
+    };
+    let dump = CoreDump::open(file.path(), None, Some(layout)).unwrap();
+    let owner = graph.chunk(0x1040).unwrap();
+    assert_eq!(owner, 0);
+    assert!(graph.bin_link(&dump, owner, 0x1090, 0x1040));
+    assert!(graph.bin_link(&dump, owner, 0x1098, 0x1040));
+    assert!(!graph.bin_link(&dump, owner, 0x10a0, 0x1040));
+    assert!(!graph.bin_link(&dump, owner, 0x1090, 0x1038));
+    graph.chunks[1].state = ChunkState::InUse;
+    assert!(!graph.bin_link(&dump, owner, 0x1090, 0x1040));
+}
