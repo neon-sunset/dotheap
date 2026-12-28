@@ -105,45 +105,25 @@ impl ThreadStacks {
         let mut runtime_threads = HashMap::new();
         if let Some(runtime) = &s.runtime
             && let Some(d) = &runtime.descriptor
-            && let Some(handle_field) = d.offset("Thread", "GCHandle")
+            && let Some(handle_field) = d
+                .offset("Thread", "ExposedObject")
+                .or_else(|| d.offset("Thread", "GCHandle"))
         {
-            for (thread, os_id) in runtime.threads(dump) {
-                if os_id <= 0 {
-                    continue;
-                }
-                let frame = d
-                    .offset("Thread", "Frame")
-                    .and_then(|o| thread.checked_add(o))
+            for (thread, _, t) in d.thread_contexts(dump) {
+                let object = thread
+                    .checked_add(handle_field)
                     .and_then(|a| dump.u64(a))
-                    .unwrap_or(0);
-                let tid = if dump.platform.is_linux() {
-                    Some(os_id)
-                } else {
-                    dump.threads
-                        .iter()
-                        .find(|t| {
-                            dump.segment_index(t.stack_pointer).is_some_and(|i| {
-                                frame >= t.stack_pointer && frame < dump.segments[i].end()
-                            })
-                        })
-                        .map(|t| t.tid)
-                };
-                if let Some(tid) = tid {
-                    let object = thread
-                        .checked_add(handle_field)
-                        .and_then(|a| dump.u64(a))
-                        .and_then(|h| dump.u64(h))
-                        .and_then(|t| s.heap.object_at(t));
-                    let name = object
-                        .and_then(|o| {
-                            s.field_values(o)
-                                .iter()
-                                .find(|f| f.field.name == "_name")
-                                .and_then(|f| f.target)
-                        })
-                        .and_then(|t| s.string_value(t, 4096));
-                    runtime_threads.insert(tid, (object, name));
-                }
+                    .and_then(|h| dump.u64(h))
+                    .and_then(|t| s.heap.object_at(t));
+                let name = object
+                    .and_then(|o| {
+                        s.field_values(o)
+                            .iter()
+                            .find(|f| f.field.name == "_name")
+                            .and_then(|f| f.target)
+                    })
+                    .and_then(|t| s.string_value(t, 4096));
+                runtime_threads.insert(t.tid, (object, name));
             }
         }
         let mut threads = Vec::new();

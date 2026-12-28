@@ -32,6 +32,7 @@ fn coreclr_regions_segments_server_heaps_and_finalization() {
             )
             .unwrap();
             assert_eq!(snapshot.heap.kind.gc, Gc::CoreClr, "{architecture} {mode}");
+            assert!(snapshot.heap.kind.stock.as_ref().unwrap().background);
             assert_eq!(
                 snapshot.heap.kind.stock.as_ref().unwrap().uses_regions,
                 mode.ends_with("regions"),

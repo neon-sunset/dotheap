@@ -24,9 +24,9 @@ page, image, first, mt = contract.PAGE, contract.IMAGE, contract.FIRST, contract
 cases = []
 for gc in ["satori", "coreclr"]:
     for arch in [62, 183]:
-        modes = ["valid", "tagged", "generic", "canonical-back-missing", "canonical-class-null", "missing-class", "null-class", "bad-backpointer",
+        modes = ["valid", "tagged", "generic", "continuation", "wrong-parent", "canonical-back-missing", "canonical-class-null", "missing-class", "null-class", "bad-backpointer",
                  "fake-mt", "bad-gcdesc", "integer-data", "unaligned-ref", "interior-ref", "outside-ref",
-                 "free-ref", "oversized", "unaligned-size", "zero-mt", "thread-cycle"]
+                 "free-ref", "oversized", "unaligned-size", "zero-mt", "thread-cycle", "direct-thread-cycle"]
         if gc == "coreclr":
             modes += ["segment-cycle", "segment-boundary", "finalization-boundary"]
         if gc == "satori":
@@ -69,7 +69,14 @@ for gc in ["satori", "coreclr"]:
                 data[512:512 + len(notes)] = notes
             types = {"MethodTable": {"EEClassOrCanonMT": 40}, "EEClass": {"MethodTable": 16},
                      "ThreadStore": {"FirstThreadLink": 8}, "Thread": {"LinkNext": 112}}
-            descriptor = json.dumps({"types": types, "globals": {"ThreadStore": page + 0x9000}}).encode()
+            globals_ = {"ThreadStore": page + 0x9000}
+            if mode in ("continuation", "wrong-parent"):
+                types["MethodTable"]["ParentMethodTable"] = 16
+                globals_.update(ContinuationSingletonEEClass=page + 0x9200, ContinuationMethodTable=page + 0x9208)
+                put(page + 0x9200, page + 0x6000)
+                put(page + 0x9208, page + 0x8100)
+            contracts = {"Thread": "c1" if mode == "direct-thread-cycle" else 1}
+            descriptor = json.dumps({"types": types, "globals": globals_, "contracts": contracts}).encode()
             data[4096 + 0xb00:4096 + 0xb08] = b"DNCCDAC\0"
             put(image + 0xb0c, len(descriptor), "I")
             put(image + 0xb10, image + 0xc00)
@@ -96,6 +103,12 @@ for gc in ["satori", "coreclr"]:
                 expected = ("Invalid", "Managed reference", first + 16)
             elif mode == "tagged":
                 put(first, mt | 3)
+            elif mode in ("continuation", "wrong-parent"):
+                put(mt + 16, page + (0x8100 if mode == "continuation" else 0x8200))
+                put(page + 0x8028, page + 0x6000)
+                put(page + 0x6010, page + 0x8000)
+                if mode == "wrong-parent":
+                    expected = ("Invalid", "EEClass.MethodTable", page + 0x6010)
             elif mode == "generic":
                 put(mt, 0x01000010, "I")
                 put(mt + 40, (page + 0x8000) | 1)
@@ -142,9 +155,10 @@ for gc in ["satori", "coreclr"]:
             elif mode == "zero-mt":
                 put(first, 0)
                 expected = ("Unverified", "Object.MethodTable", first)
-            elif mode == "thread-cycle":
-                put(page + 0x9108, page + 0x9270)
-                put(page + 0x9270, page + 0x9270)
+            elif mode in ("thread-cycle", "direct-thread-cycle"):
+                link = page + (0x9200 if mode == "direct-thread-cycle" else 0x9270)
+                put(page + 0x9108, link)
+                put(page + 0x9270, link)
                 expected = ("Invalid", "Thread.LinkNext", page + 0x9270)
             elif mode == "tracker-cycle":
                 put(contract.REGION + 120, page + 0x7000)

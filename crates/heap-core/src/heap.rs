@@ -651,6 +651,7 @@ impl ManagedHeap {
         self.saved.free_method_table = self
             .regions
             .iter()
+            .filter(|r| r.object_start < r.used && r.gc_storage.is_none())
             .find_map(|r| {
                 let mt = self.dump.u64(r.object_start)? & !7;
                 (mt != 0

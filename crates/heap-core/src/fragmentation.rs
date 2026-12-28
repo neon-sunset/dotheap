@@ -473,7 +473,12 @@ fn region_reason(
         return ALLOCATING;
     }
     if !region.has_generation() {
-        return if region.queue == "Allocator" {
+        return if region.queue == "Allocator bitmap" {
+            (
+                "Free granules in allocator bitmaps",
+                "Committed memory in free 2 MiB granules available for allocation.",
+            )
+        } else if region.queue == "Allocator" {
             SATORI_FREE_REGION
         } else {
             NO_GENERATION

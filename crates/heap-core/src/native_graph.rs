@@ -3,7 +3,7 @@ use crate::{
     analysis::HeapSnapshot,
     bytes::ReadBytes,
     column::ColumnStore,
-    core_dump::Cursor,
+    core_dump::{CoreDump, Cursor},
     graph::{DominatorGraph, dominators, valid_parent_forest},
     native_memory::first_chunk,
     symbols::{LibrarySymbols, demangle},
@@ -780,6 +780,21 @@ impl NativeGraphData {
             sources.insert(at, source.into());
         }
     }
+    // The last word of a live allocation overlaps the next chunk's prev_size.
+    // A bin head points there too, but the free chunk links back to it.
+    fn bin_link(&self, dump: &CoreDump, j: usize, slot: u64, value: u64) -> bool {
+        value == self.chunks[j].end()
+            && self.chunks.get(j + 1).is_some_and(|next| {
+                next.start == value
+                    && next.state == ChunkState::Free
+                    && (slot
+                        .checked_sub(16)
+                        .is_some_and(|head| dump.u64(value + 24) == Some(head))
+                        || slot
+                            .checked_sub(24)
+                            .is_some_and(|head| dump.u64(value + 16) == Some(head)))
+            })
+    }
     fn scan_roots(&mut self, s: &HeapSnapshot) {
         let dump = &s.dump;
         let mut stacks = HashMap::new();
@@ -836,6 +851,7 @@ impl NativeGraphData {
                     if let Some(v) = bytes.u64(k).or_else(|| dump.u64(slot))
                         && let Some(j) = self.chunk(v)
                         && self.chunks[j].live()
+                        && !self.bin_link(dump, j, slot, v)
                     {
                         self.add_root(j, &source);
                     }

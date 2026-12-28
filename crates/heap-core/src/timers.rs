@@ -170,22 +170,18 @@ impl HeapSnapshot {
                     kind = "System.Timers.Timer".into();
                     skip.insert("System.Timers.Timer");
                     if let Some(handler) = self.target(timer, "_onIntervalElapsed") {
-                        let mut handlers: Vec<_> = self
-                            .elements(self.target(handler, "_invocationList"))
-                            .into_iter()
-                            .flatten()
-                            .collect();
-                        if handlers.is_empty() {
-                            handlers.push(handler);
-                        }
+                        let single = [handler as i32];
+                        let handlers = self.invocation_list(handler).unwrap_or(&single);
                         let mut methods = Vec::new();
-                        for &handler in &handlers {
-                            if let Some(method) = self.delegate_method_with_source(handler)? {
+                        for &handler in handlers {
+                            if let Some(method) =
+                                self.delegate_method_with_source(handler as usize)?
+                            {
                                 methods.push(method);
                             }
                         }
                         what = methods.join(", ");
-                        target = self.target(handlers[0], "_target");
+                        target = self.target(handlers.first().map(|&h| h as usize), "_target");
                     } else {
                         what = "no Elapsed handler".into();
                     }

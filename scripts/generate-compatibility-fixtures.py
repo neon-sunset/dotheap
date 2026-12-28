@@ -17,7 +17,8 @@ def gc_storage(path, layout, kind):
     contract.core(path, layout=layout, storage="gc-data")
     data = bytearray(path.read_bytes())
     page, region, first = contract.PAGE, contract.REGION, contract.FIRST
-    used, committed, _, _, _, queue, _, _, _ = contract.OFFSETS[layout]
+    bitmap = layout in ("bitmap", "swept")
+    used, committed, _, _, _, queue, _, _, _ = contract.OFFSETS["current" if bitmap else layout]
 
     def write(address, value, fmt="Q"):
         struct.pack_into("<" + fmt, data, 8192 + address - page, value)
@@ -38,12 +39,32 @@ def gc_storage(path, layout, kind):
     if kind == "finalization-storage":
         size, q = 8192 * 16, heap + 0x300
         write(region + 64, first + size)
-        write(q + 128, 8191)
-        write(q + 144, first)
-        write(q + 152, heap)
+        mask = q + (256 if bitmap else 128)
+        write(mask, 8191)
+        write(mask + 16, first)
+        write(mask + 24, heap)
     else:
         write(region + 64, first + 502 * 4096)
-        write(heap + 80, pool)
+        if kind == "allocator-metadata":
+            # The work-list header is itself in a GC-owned region.
+            metadata = region + (1 << 21)
+            pool = metadata + 0x9080
+            write(metadata + queue, 0)
+            write(metadata + 64, metadata + 0xa000)
+            write(metadata + used, metadata + 0xa000)
+            # Stale contents of a free granule must not establish the free MethodTable.
+            data.extend(bytes(2 << 20))
+            data[176:232] = contract.segment(1, 8192, page, len(data) - 8192)
+            write(page + (3 << 21), page + 0x2100)
+            write(page + 0x600, 0b11111000, "B")
+            for i, value in enumerate((64, 3, 0, 128, 65), 3):
+                write(page + 0x680 + i, value, "B")
+        if bitmap:
+            write(heap + 8, pool)
+            write(pool, 3)
+            pool += 4 * 128
+        else:
+            write(heap + 80, pool)
         write(pool, 0 if kind == "unrooted-work-chunks" else first)
         for i in range(502):
             chunk = first + i * 4096
@@ -296,6 +317,13 @@ def generate(folder):
         add(layout + "-changing-header", layout=layout, storage="gc-data", invalid="committed-past-end")
         add(layout + "-irrelevant-build-id", layout=layout, build="00112233445566778899aabbccddeeff", commit=contract.COMMIT)
         add(layout + "-no-version", layout=layout, version=None)
+    for layout in contract.TAILS:
+        add(layout, layout=layout, finalizable=True, commit=contract.COMMIT)
+    for layout in ("bitmap", "swept"):
+        for kind in ("work-chunks", "unrooted-work-chunks", "finalization-storage"):
+            gc_storage(folder / f"{layout}-{kind}.dmp", layout, kind)
+    gc_storage(folder / "allocator-metadata.dmp", "swept", "allocator-metadata")
+    add("ambiguous-tail", invalid="ambiguous-tail", error="layout")
     add("empty-current", empty=True)
     add("ambiguous", layout="previous", empty=True, error="layout")
     add("ambiguous-with-commit", layout="previous", empty=True, commit=contract.COMMIT, error="layout")
@@ -459,7 +487,8 @@ def coreclr(path, architecture, mode, reserved_end=None):
     put(page + 8, 0)
     put(page + 24, 0)
     dac = image + 0x400
-    put(dac, 0x0402)
+    server = mode.startswith("server")
+    put(dac, 0x0902 if server else 0x0402)
     put(dac + 8, 64)
     put(dac + 16, 5)
 
@@ -467,10 +496,10 @@ def coreclr(path, architecture, mode, reserved_end=None):
         put(dac + 24 + index * 8, address)
 
     regions = mode.endswith("regions")
-    server = mode.startswith("server")
     variable(0, image + 0x800)
     variable(1, image + 0x801)
-    put(image + 0x800, int(regions), "B")
+    variable(6, image + 0x810)
+    put(image + 0x800, int(regions) | (2 if server else 0), "B")
     put(image + 0x801, int(server), "B")
     table, segment = page + 0x1000, page + 0x1800
     variable(3, table)

@@ -393,6 +393,24 @@ impl HeapSnapshot {
             .map(|t| t.type_id)
             .collect()
     }
+    pub(crate) fn invocation_list(&self, delegate: usize) -> Option<&[i32]> {
+        let (list, count, array_type) = if let Some(list) = self.target(delegate, "_invocationList")
+        {
+            (list, "_invocationCount", "System.Object[]")
+        } else {
+            (
+                self.target(delegate, "_helperObject")?,
+                "_extraData",
+                "System.Delegate+Wrapper[]",
+            )
+        };
+        if self.type_name(list) != array_type {
+            return None;
+        }
+        // Both arrays have one reference per entry and may be shared with a longer list.
+        let count = usize::try_from(self.integer(delegate, count)?).ok()?;
+        self.graph.reference_rows.row(list).get(..count)
+    }
     pub fn delegate_method(&self, d: usize) -> Result<Option<String>> {
         let code = self.code_map()?;
         for name in ["_methodPtrAux", "_methodPtr"] {

@@ -1,4 +1,7 @@
-use crate::{analysis::HeapSnapshot, queries::FieldValue};
+use crate::{
+    Result, analysis::HeapSnapshot, code_map::LocationKind, gc_desc::GcDesc, graph::RootKind,
+    queries::FieldValue, type_names::FieldInfo,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -356,10 +359,180 @@ pub(crate) fn field_targets(field: &FieldValue) -> impl Iterator<Item = usize> +
     })
 }
 
+pub(crate) const RUNTIME_TASK: &str =
+    "System.Runtime.CompilerServices.AsyncHelpers+RuntimeAsyncTask`1<";
+pub(crate) const TASK_CONTINUATION: &str =
+    "System.Runtime.CompilerServices.RuntimeAsyncTaskContinuation";
+const SOURCE_CONTINUATION: &str =
+    "System.Runtime.CompilerServices.AsyncHelpers+ValueTaskSourceContinuation";
+const CONTINUATION: &str = "System.Runtime.CompilerServices.Continuation";
+
+pub(crate) struct RuntimeChain {
+    pub head: usize,
+    pub awaited: Option<usize>,
+    pub frames: Vec<usize>,
+}
+
 impl HeapSnapshot {
+    fn is_runtime_frame(&self, object: usize) -> bool {
+        self.names
+            .fields(self.heap.method_table(object).address)
+            .iter()
+            .any(|field| field.name == "ResumeInfo" && field.declaring_type == CONTINUATION)
+    }
+
+    pub(crate) fn runtime_chain(&self, task: usize) -> Option<RuntimeChain> {
+        self.continuation_chain(self.target(task, "m_stateObject")?)
+    }
+
+    pub(crate) fn continuation_chain(&self, head: usize) -> Option<RuntimeChain> {
+        let (awaited, mut next) = match self.type_name(head).as_str() {
+            TASK_CONTINUATION => (self.target(head, "Task"), self.target(head, "Next")),
+            SOURCE_CONTINUATION => (self.target(head, "Source"), self.target(head, "Next")),
+            _ => (None, Some(head)),
+        };
+        // The dispatcher resumes the innermost frame first. Next points to its caller.
+        let mut frames = Vec::new();
+        while let Some(frame) = next {
+            if frames.len() == 256 || frames.contains(&frame) || !self.is_runtime_frame(frame) {
+                return None;
+            }
+            frames.push(frame);
+            next = self.target(frame, "Next");
+        }
+        Some(RuntimeChain {
+            head,
+            awaited,
+            frames,
+        })
+    }
+
+    pub(crate) fn runtime_frame_name(&self, frame: usize) -> Result<String> {
+        let ip = self
+            .runtime
+            .as_ref()
+            .and_then(|r| r.descriptor.as_ref())
+            .and_then(|d| d.offset("AsyncResumeInfo", "DiagnosticIP"))
+            .and_then(|offset| (self.integer(frame, "ResumeInfo")? as u64).checked_add(offset))
+            .and_then(|a| self.dump.u64(a))
+            .filter(|&ip| ip != 0);
+        let Some(ip) = ip else {
+            return Ok("runtime async".into());
+        };
+        Ok(self
+            .code_map()?
+            .locate(ip)
+            .filter(|l| l.kind == LocationKind::Managed)
+            .map(|l| l.name)
+            .unwrap_or_else(|| format!("runtime async at 0x{ip:x}")))
+    }
+
+    // During dispatch the task clears m_stateObject. Require the task on the stack,
+    // a continuation passed to the resume stub and its method in the active frames.
+    pub(crate) fn dispatched_frame(&self, task: usize) -> Result<Option<(usize, i32)>> {
+        let mut result = None;
+        for &source in self.graph.sources_of.row(task) {
+            let RootKind::Stack { tid } = self.graph.sources[source as usize].kind else {
+                continue;
+            };
+            let stacks = self.thread_stacks()?;
+            let Some(thread) = stacks.thread(tid) else {
+                continue;
+            };
+            for (index, pair) in thread.frames.windows(2).enumerate() {
+                if stacks.describe(pair[0].return_address) != "dynamic method IL_STUB_AsyncResume" {
+                    continue;
+                }
+                let caller = stacks.describe(pair[1].return_address);
+                if !caller.starts_with(RUNTIME_TASK) || !caller.ends_with("DispatchContinuations") {
+                    continue;
+                }
+                // On x64 the stub can pass the continuation in a register.
+                // Include the resumed method's frame for its spill.
+                let start = thread.frames[..index]
+                    .last()
+                    .map_or(thread.stack_pointer, |f| f.slot + 8);
+                for slot in (start..pair[1].slot).step_by(8) {
+                    let Some(frame) = self.dump.u64(slot).and_then(|p| self.heap.object_at(p))
+                    else {
+                        continue;
+                    };
+                    if !self.is_runtime_frame(frame) {
+                        continue;
+                    }
+                    let method = self.runtime_frame_name(frame)?;
+                    let active = std::iter::once(thread.instruction_pointer)
+                        .chain(thread.frames[..index].iter().map(|f| f.return_address))
+                        .any(|ip| stacks.code.locate(ip).is_some_and(|l| l.name == method));
+                    if active {
+                        if result.is_some_and(|other| other != (frame, tid)) {
+                            return Ok(None);
+                        }
+                        result = Some((frame, tid));
+                    }
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    fn continuation_fields(&self, frame: usize) -> Vec<(FieldValue, Vec<usize>)> {
+        let Some(next) = self.field(frame, "Next") else {
+            return vec![];
+        };
+        let mut fields = Vec::new();
+        let start = self.heap.addresses[frame];
+        // JIT spill slots have a GC descriptor but no metadata field names.
+        if let Ok(desc) = GcDesc::read(self.heap.method_table(frame), &self.dump) {
+            desc.slots(
+                start,
+                self.heap.size(frame),
+                self.heap.lengths[frame],
+                |address| {
+                    if address != next.address
+                        && let Some(target) =
+                            self.dump.u64(address).and_then(|a| self.heap.object_at(a))
+                    {
+                        let offset = (address - start) as usize;
+                        let name = format!("saved reference +0x{offset:x}");
+                        fields.push((
+                            FieldValue {
+                                path: format!(".{name}"),
+                                field: FieldInfo {
+                                    name,
+                                    offset,
+                                    element_type: 0x1c,
+                                    declaring_type: CONTINUATION.into(),
+                                    value_type: None,
+                                },
+                                address,
+                                display: self.type_name(target),
+                                target: Some(target),
+                                children: vec![],
+                            },
+                            vec![target],
+                        ));
+                    }
+                },
+            );
+        }
+        fields
+    }
+
     pub fn state_machine_fields(&self, object: usize) -> Vec<(FieldValue, Vec<usize>)> {
         let Some(machine) = self.field(object, "StateMachine") else {
-            return Vec::new();
+            if self.type_name(object).starts_with(RUNTIME_TASK) {
+                return self
+                    .runtime_chain(object)
+                    .and_then(|chain| chain.frames.last().copied())
+                    .map(|frame| self.continuation_fields(frame))
+                    .unwrap_or_default();
+            }
+            return if self.is_runtime_frame(object) {
+                self.continuation_fields(object)
+            } else {
+                Vec::new()
+            };
         };
         let end_object = if machine.children.is_empty() {
             machine.target.unwrap_or(object)

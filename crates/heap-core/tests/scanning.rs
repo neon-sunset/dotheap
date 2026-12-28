@@ -10,12 +10,36 @@ fn runtime_signatures_and_words_cross_unaligned_compressed_frames() {
     let directory = tempfile::tempdir().unwrap();
     let mut bytes = vec![0; BLOCK_SIZE * 3];
     let base = 0x100000;
-    let version = b"@(#)Version 10.0.99-test\0";
+    let version = b"@(#)Version 11.0.99-test\0";
     let version_at = BLOCK_SIZE - 5;
     bytes[version_at..version_at + version.len()].copy_from_slice(version);
+    let gc = br#"{"contracts":{"GC":"c1"}}"#;
+    let runtime = br#"{
+        "contracts":{"Thread":"c1"},
+        "types":{"ThreadStore":{"FirstThreadLink":8},"Thread":{"LinkNext":152,"OSId":272}},
+        "globals":{"ThreadStore":[[1],"pointer"]}
+    }"#;
+    for (at, data, json) in [(128, 512, gc.as_slice()), (168, 768, runtime.as_slice())] {
+        bytes[at..at + 8].copy_from_slice(b"DNCCDAC\0");
+        bytes[at + 12..at + 16].copy_from_slice(&(json.len() as u32).to_le_bytes());
+        bytes[at + 16..at + 24].copy_from_slice(&(base + data as u64).to_le_bytes());
+        bytes[data..data + json.len()].copy_from_slice(json);
+    }
+    for (at, value) in [
+        (168 + 24, 2),
+        (168 + 32, base + 256),
+        (256 + 8, base + 1024),
+        (1024, base + 1104),
+        (1104 + 8, base + 2048),
+        (2048 + 152, base + 2560),
+        (2048 + 272, 42),
+        (2560 + 272, 43),
+    ] {
+        bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    }
     let vars_at = BLOCK_SIZE * 2 - 32;
     for (offset, value) in [
-        (0, 0x102u64),
+        (0, 0x902u64),
         (8, 512),
         (16, 5),
         (24, base + 128),
@@ -77,8 +101,12 @@ fn runtime_signatures_and_words_cross_unaligned_compressed_frames() {
             Some(base + version_at as u64)
         );
         let runtime = RuntimeInfo::find(&dump).unwrap();
-        assert!(runtime.version.as_ref().unwrap().contains("10.0.99-test"));
+        assert!(runtime.version.as_ref().unwrap().contains("11.0.99-test"));
         assert_eq!(runtime.gc_dac_vars, Some(base + vars_at as u64));
+        assert_eq!(
+            runtime.threads(&dump),
+            [(base + 2048, 42), (base + 2560, 43)]
+        );
         dump.check().unwrap();
     }
 }

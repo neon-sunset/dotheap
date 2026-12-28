@@ -142,6 +142,8 @@ impl AsyncGraph<'_> {
                 } else {
                     without_namespaces(&snapshot.type_name(awaited))
                 }
+            } else if method.awaiting_unknown() {
+                "unknown awaited object".into()
             } else {
                 "nothing (not awaiting)".into()
             };

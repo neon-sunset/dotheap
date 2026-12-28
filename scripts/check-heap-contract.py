@@ -15,11 +15,21 @@ OFFSETS = {
     "previous": (80, 88, 112, 136, 144, 152, 160, 176, 184),
     "current": (88, 96, 120, 144, 152, 160, 168, 220, 228),
 }
+TAILS = {
+    "budget": (232, 240),
+    "local": (240, 252),
+    "bitmap": (240, 252),
+    "swept": (248, 260),
+}
 COMMIT = "9df7b3d86e4851514c5a1022ba2e54b16350e6a4"
 LAYOUTS = {
     "legacy": "Satori before 3ed9d3c8680",
     "previous": "Satori from 3ed9d3c8680 through dc9a20118d2",
     "current": "Satori since 9df7b3d86e4 (2026-10-15)",
+    "budget": "Satori with allocation budgets (3ae6f8dd085 / 5a82f18981e)",
+    "local": "Satori with thread-local bitmaps (912025bc34a / dbe3b1640f4)",
+    "bitmap": "Satori with thread-local bitmaps (912025bc34a / dbe3b1640f4)",
+    "swept": "Satori with swept occupancy (96db10d54cd)",
 }
 
 
@@ -41,7 +51,10 @@ def core(path, *, layout="current", base=32, component=0, length=0,
          series=((8, 8),), runs=(), offset=0, refs=None, rooted=False,
          finalizable=False, commit=None, build=None, version="42.42.42.42424",
          empty=False, invalid=None, storage=None):
-    used, committed, trackers, prev, nxt, queue, occupancy, count, pinned = OFFSETS[layout]
+    offsets = OFFSETS["current"] if layout in TAILS else OFFSETS[layout]
+    used, committed, trackers, prev, nxt, queue, occupancy, count, pinned = offsets
+    if layout in TAILS:
+        count, pinned = TAILS[layout]
     memory = bytearray(0x410000 if storage == "gc-data" else 0x210000)
 
     def write(address, value, fmt="Q"):
@@ -53,6 +66,13 @@ def core(path, *, layout="current", base=32, component=0, length=0,
     write(PAGE + 24, REGION)
     write(PAGE + 56, PAGE + 0x400)
     memory[0x401] = 1
+    if layout in ("bitmap", "swept"):
+        write(PAGE + 64, PAGE + 0x600)
+        write(PAGE + 72, PAGE + 0x640)
+        write(PAGE + 80, PAGE + 0x680)
+        write(REGION + (200 if layout == "swept" else 192), REGION + (1 << 21))
+        if storage == "gc-data":
+            write(REGION + (1 << 21) + (200 if layout == "swept" else 192), REGION + (1 << 22))
     write(REGION + 16, -1 if storage else 2, "i")
     write(REGION + 24, REGION + (1 << 21))
     write(REGION + 32, PAGE)
@@ -126,7 +146,11 @@ def core(path, *, layout="current", base=32, component=0, length=0,
     write(PAGE + 0x2204, 24, "I")
     for address in addresses[1:]:
         write(address, PAGE + 0x2200)
+    if invalid == "ambiguous-tail":
+        write(REGION + 232, 1, "I")
+        write(REGION + 228, 0, "B")
     if finalizable:
+        write(REGION + pinned + 1, 1, "B")
         write(REGION + trackers, PAGE + 0x4000)
         write(PAGE + 0x4000, 1)
         write(PAGE + 0x4010, addresses[1])
@@ -241,6 +265,9 @@ def main():
             check(binary, directory, layout + "-build-b", layout=layout,
                   build="ffeeddccbbaa99887766554433221100", commit="abcdef0123456789", version="10.0.999.12345")
             check(binary, directory, layout + "-no-version", layout=layout, version=None)
+        for layout in TAILS:
+            check(binary, directory, layout, layout=layout, finalizable=True, commit=COMMIT)
+        check(binary, directory, "ambiguous-tail", invalid="ambiguous-tail", error="layout")
         check(binary, directory, "empty-current", empty=True)
         check(binary, directory, "ambiguous", layout="previous", empty=True, error="layout")
         check(binary, directory, "ambiguous-with-commit", layout="previous", empty=True, commit=COMMIT, error="layout")

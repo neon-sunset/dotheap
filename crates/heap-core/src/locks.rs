@@ -14,6 +14,7 @@ use std::{
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HeldLock {
     pub object: usize,
+    backing_lock: Option<usize>,
     pub kind: String,
     pub owner: Option<i32>,
     pub recursion: usize,
@@ -43,9 +44,13 @@ impl HeapSnapshot {
         let compute = || {
             let mut os_threads = HashMap::new();
             let mut sync_table = None;
+            let mut managed_sync_block = None;
             if let Some(runtime) = &self.runtime
                 && let Some(d) = &runtime.descriptor
             {
+                managed_sync_block = d
+                    .offset("SyncBlock", "Lock")
+                    .zip(d.offset("SyncBlock", "ThinLock"));
                 if let Some(offset) = d.offset("Thread", "Id") {
                     for (thread, os_id) in runtime.threads(&self.dump) {
                         if let Some(id) = thread.checked_add(offset).and_then(|a| self.dump.u32(a))
@@ -68,44 +73,55 @@ impl HeapSnapshot {
                 }
             }
             let mut locks = Vec::new();
+            let mut monitors = HashMap::new();
             let mut cursor = Cursor::new(&self.dump, true);
             for i in 0..self.heap.count() {
-                let Some(header) = self.heap.addresses[i]
+                let Some(mut header) = self.heap.addresses[i]
                     .checked_sub(4)
                     .and_then(|a| cursor.u32(a))
                     .filter(|&h| h & 0x0fff_ffff != 0)
                 else {
                     continue;
                 };
-                if header & 0x0800_0000 == 0 {
-                    let id = header & 0xffff;
-                    if id != 0 {
-                        locks.push(HeldLock {
-                            object: i,
-                            kind: "Monitor".into(),
-                            owner: os_threads.get(&id).copied(),
-                            recursion: ((header >> 16) & 63) as usize + 1,
-                            waiters: 0,
-                        });
-                    }
-                } else if header & 0x0400_0000 == 0
+                if header & 0x0c00_0000 == 0x0800_0000
                     && let Some((base, size, offset)) = sync_table
                 {
                     let index = (header & 0x03ff_ffff) as u64;
-                    if let Some(block) = index
+                    let Some(block) = index
                         .checked_mul(size)
                         .and_then(|a| a.checked_add(base))
                         .and_then(|a| a.checked_add(offset))
                         .and_then(|a| self.dump.u64(a))
                         .filter(|&b| b != 0)
-                        && let Some(state) = self.dump.u32(block).filter(|&s| s & 1 != 0)
-                    {
+                    else {
+                        continue;
+                    };
+                    if let Some((lock, thin)) = managed_sync_block {
+                        // .NET 11 sync blocks hold a thin lock or a handle to a managed Lock.
+                        if let Some(handle) = block
+                            .checked_add(lock)
+                            .and_then(|a| self.dump.u64(a))
+                            .filter(|&h| h != 0)
+                        {
+                            if let Some(o) =
+                                self.dump.u64(handle).and_then(|a| self.heap.object_at(a))
+                            {
+                                monitors.insert(o, i);
+                            }
+                            continue;
+                        }
+                        header = block
+                            .checked_add(thin)
+                            .and_then(|a| self.dump.u32(a))
+                            .unwrap_or(0);
+                    } else if let Some(state) = self.dump.u32(block).filter(|&s| s & 1 != 0) {
                         let id = block
                             .checked_add(8)
                             .and_then(|a| self.dump.u32(a))
                             .unwrap_or(0);
                         locks.push(HeldLock {
                             object: i,
+                            backing_lock: None,
                             kind: "Monitor".into(),
                             owner: os_threads.get(&id).copied(),
                             recursion: block
@@ -116,13 +132,33 @@ impl HeapSnapshot {
                         });
                     }
                 }
+                let id = header & 0xffff;
+                if header & 0x0800_0000 == 0 && id != 0 {
+                    locks.push(HeldLock {
+                        object: i,
+                        backing_lock: None,
+                        kind: "Monitor".into(),
+                        owner: os_threads.get(&id).copied(),
+                        recursion: ((header >> 16) & 63) as usize + 1,
+                        waiters: 0,
+                    });
+                }
             }
             for o in self.objects(&self.type_ids(|s| s == "System.Threading.Lock")) {
                 if let Some(state) = self.integer(o, "_state").filter(|&s| s & 1 != 0) {
+                    let monitor = monitors.get(&o).copied();
+                    let owner = self.integer(o, "_owningThreadId").and_then(|id| {
+                        if managed_sync_block.is_some() {
+                            os_threads.get(&(id as u32)).copied()
+                        } else {
+                            Some(id as i32)
+                        }
+                    });
                     locks.push(HeldLock {
-                        object: o,
-                        kind: "Lock".into(),
-                        owner: self.integer(o, "_owningThreadId").map(|v| v as i32),
+                        object: monitor.unwrap_or(o),
+                        backing_lock: monitor.map(|_| o),
+                        kind: if monitor.is_some() { "Monitor" } else { "Lock" }.into(),
+                        owner,
                         recursion: self.integer(o, "_recursionCount").unwrap_or(0).max(0) as usize
                             + 1,
                         waiters: (state as u32 >> 7) as usize,
@@ -138,21 +174,10 @@ impl HeapSnapshot {
             let stacks = self.thread_stacks()?;
             let mut dump_thread = HashMap::new();
             if !self.dump.platform.is_linux()
-                && let Some(r) = &self.runtime
-                && let Some(offset) = r
-                    .descriptor
-                    .as_ref()
-                    .and_then(|d| d.offset("Thread", "Frame"))
+                && let Some(d) = self.runtime.as_ref().and_then(|r| r.descriptor.as_ref())
             {
-                for (thread, os_id) in r.threads(&self.dump) {
-                    if let Some(frame) = thread.checked_add(offset).and_then(|a| self.dump.u64(a))
-                        && let Some(t) = stacks
-                            .threads
-                            .iter()
-                            .find(|t| frame >= t.stack_pointer && frame < t.stack_end)
-                    {
-                        dump_thread.insert(os_id, t.tid);
-                    }
+                for (_, os_id, t) in d.thread_contexts(&self.dump) {
+                    dump_thread.insert(os_id, t.tid);
                 }
             }
             let locks: Vec<_> = self
@@ -167,6 +192,9 @@ impl HeapSnapshot {
             let mut addresses = HashMap::new();
             for l in &locks {
                 addresses.entry(self.heap.addresses[l.object]).or_insert(l);
+                if let Some(o) = l.backing_lock {
+                    addresses.entry(self.heap.addresses[o]).or_insert(l);
+                }
             }
             let mut waits = Vec::new();
             for t in stacks

@@ -1,10 +1,10 @@
 use crate::{
     bytes::ReadBytes,
-    core_dump::{CoreDump, Platform},
+    core_dump::{CoreDump, Platform, Thread},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -66,7 +66,9 @@ impl RuntimeInfo {
                             .or_else(|| at.checked_add(offset as u64).and_then(|p| dump.u64(p)))
                     };
                     if descriptor.is_none() && word(0) == Some(0x0043_4144_4343_4e44) {
-                        descriptor = ContractDescriptor::read(dump, at);
+                        // .NET 11 ships separate GC descriptors with the same signature.
+                        descriptor = ContractDescriptor::read(dump, at)
+                            .filter(|d| !d.contracts.contains_key("GC"));
                     }
                     if gc_dac_vars.is_none()
                         && s.writable
@@ -162,7 +164,7 @@ pub struct ContractDescriptor {
     pub address: u64,
     pub types: BTreeMap<String, BTreeMap<String, u64>>,
     pub globals: BTreeMap<String, u64>,
-    pub contracts: BTreeMap<String, u64>,
+    pub contracts: BTreeMap<String, Value>,
 }
 
 impl ContractDescriptor {
@@ -229,7 +231,7 @@ impl ContractDescriptor {
             .and_then(Value::as_object)
             .into_iter()
             .flatten()
-            .filter_map(|(k, v)| v.as_u64().map(|n| (k.clone(), n)))
+            .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         Some(Self {
             address,
@@ -240,6 +242,19 @@ impl ContractDescriptor {
     }
     pub fn offset(&self, kind: &str, field: &str) -> Option<u64> {
         self.types.get(kind)?.get(field).copied()
+    }
+
+    // Runtime-generated continuations share one EEClass and have no TypeDef.
+    pub(crate) fn is_continuation(&self, dump: &CoreDump, mt: u64) -> bool {
+        let matches = |global: &str, field: &str| {
+            let value = dump.u64(*self.globals.get(global)?)?;
+            Some(
+                value != 0
+                    && dump.u64(mt.checked_add(self.offset("MethodTable", field)?)?)? == value,
+            )
+        };
+        matches("ContinuationSingletonEEClass", "EEClassOrCanonMT") == Some(true)
+            && matches("ContinuationMethodTable", "ParentMethodTable") == Some(true)
     }
 
     pub fn allocation_contexts(&self, dump: &CoreDump) -> Vec<(u64, i32)> {
@@ -262,13 +277,63 @@ impl ContractDescriptor {
             .collect()
     }
 
+    // The original list points at embedded links. Thread c1 points at Thread itself.
+    pub(crate) fn thread_link_offsets(&self) -> Option<(u64, u64)> {
+        let next = self.offset("Thread", "LinkNext")?;
+        Some(if self.contracts.get("Thread").is_some_and(|v| v == "c1") {
+            (0, next)
+        } else {
+            (next, 0)
+        })
+    }
+
+    // Mach-O thread commands carry register sets but no OS thread IDs.
+    pub(crate) fn thread_contexts<'a>(&self, dump: &'a CoreDump) -> Vec<(u64, i32, &'a Thread)> {
+        let linux = dump.platform.is_linux();
+        let contexts: HashMap<_, _> = dump
+            .threads
+            .iter()
+            .filter_map(|t| {
+                let key = if linux {
+                    t.tid as usize
+                } else {
+                    dump.segment_index(t.stack_pointer)?
+                };
+                Some((key, t))
+            })
+            .collect();
+        self.threads(dump)
+            .into_iter()
+            .filter_map(|(thread, id)| {
+                if id <= 0 {
+                    return None;
+                }
+                let t = if linux {
+                    *contexts.get(&(id as usize))?
+                } else {
+                    let pointer =
+                        |name| dump.u64(thread.checked_add(self.offset("Thread", name)?)?);
+                    let lookup = |address| {
+                        let t = *contexts.get(&dump.segment_index(address)?)?;
+                        (address >= t.stack_pointer).then_some(t)
+                    };
+                    pointer("CachedStackBase")
+                        .and_then(|v| v.checked_sub(1))
+                        .and_then(lookup)
+                        .or_else(|| lookup(pointer("Frame")?))?
+                };
+                Some((thread, id, t))
+            })
+            .collect()
+    }
+
     pub fn threads(&self, dump: &CoreDump) -> Vec<(u64, i32)> {
         let mut result = Vec::new();
-        let Some((mut link, next_offset, id_offset)) = (|| {
+        let Some((mut link, (embedded, next), id_offset)) = (|| {
             let store = dump.u64(*self.globals.get("ThreadStore")?)?;
             Some((
                 dump.u64(store.checked_add(self.offset("ThreadStore", "FirstThreadLink")?)?)?,
-                self.offset("Thread", "LinkNext")?,
+                self.thread_link_offsets()?,
                 self.offset("Thread", "OSId")?,
             ))
         })() else {
@@ -276,7 +341,7 @@ impl ContractDescriptor {
         };
         let mut seen = HashSet::new();
         while link != 0 && result.len() < 100_000 && seen.insert(link) {
-            let Some(thread) = link.checked_sub(next_offset) else {
+            let Some(thread) = link.checked_sub(embedded) else {
                 break;
             };
             let id = thread
@@ -284,7 +349,10 @@ impl ContractDescriptor {
                 .and_then(|at| dump.u64(at))
                 .unwrap_or(0);
             result.push((thread, i32::try_from(id).unwrap_or(0)));
-            link = dump.u64(link).unwrap_or(0);
+            link = link
+                .checked_add(next)
+                .and_then(|p| dump.u64(p))
+                .unwrap_or(0);
         }
         result
     }

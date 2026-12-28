@@ -800,7 +800,9 @@ impl HeapSnapshot {
                     if let Some(storage) = &r.gc_storage {
                         return storage.clone();
                     }
-                    if r.generation < 0 && r.queue == "Allocator" {
+                    if r.generation < 0
+                        && matches!(r.queue.as_str(), "Allocator" | "Allocator bitmap")
+                    {
                         "free"
                     } else if r.generation < 0 {
                         "unassigned"

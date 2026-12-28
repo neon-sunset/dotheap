@@ -127,6 +127,17 @@ fn synthetic_layouts_references_and_finalization() {
         assert_eq!(heap.kind.layout, case.layout, "{}", case.name);
         assert_eq!(heap.count(), case.objects, "{}", case.name);
         assert_eq!(
+            heap.regions[0].obj_count, case.objects as i32,
+            "{}",
+            case.name
+        );
+        assert_eq!(
+            heap.regions[0].has_pinned_objects,
+            case.objects > 0,
+            "{}",
+            case.name
+        );
+        assert_eq!(
             graph.pending_count,
             usize::from(case.finalizable),
             "{}",

@@ -210,6 +210,7 @@ impl HeapSnapshot {
                     *registered.entry(engine).or_default() += 1;
                 }
             }
+            let queued = self.queued_socket_events()?;
             let engines = self
                 .objects(&self.type_ids(|s| s == "System.Net.Sockets.SocketAsyncEngine"))
                 .into_iter()
@@ -218,9 +219,12 @@ impl HeapSnapshot {
                     object,
                     fd: self.integer(object, "_port"),
                     registered: registered.get(&object).copied().unwrap_or(0),
-                    queued_events: self
-                        .concurrent_queue_items(self.target(object, "_eventQueue"))
-                        .len(),
+                    queued_events: match self.target(object, "_eventPool") {
+                        Some(pool) => queued.get(&pool).copied().unwrap_or(0),
+                        None => self
+                            .concurrent_queue_items(self.target(object, "_eventQueue"))
+                            .len(),
+                    },
                 })
                 .collect();
             Ok(Network {
@@ -231,6 +235,32 @@ impl HeapSnapshot {
             })
         };
         self.saved("network", compute)
+    }
+
+    // .NET 11 queues trees of events. The pool identifies their engine and contains idle events.
+    fn queued_socket_events(&self) -> Result<HashMap<usize, usize>> {
+        let mut counts = HashMap::new();
+        let ids = self.type_ids(|s| s == "System.Net.Sockets.SocketAsyncEngine+SocketIOEvent");
+        if ids.is_empty() {
+            return Ok(counts);
+        }
+        let mut pending: Vec<_> = self
+            .queued_work_items()?
+            .iter()
+            .map(|work| work.object)
+            .filter(|&o| ids.contains(&self.heap.type_ids[o]))
+            .collect();
+        let mut seen = HashSet::new();
+        while let Some(event) = pending.pop() {
+            if seen.insert(event)
+                && let Some(pool) = self.target(event, "_pool")
+            {
+                *counts.entry(pool).or_default() += 1;
+                pending.extend(self.target(event, "_left"));
+                pending.extend(self.target(event, "_right"));
+            }
+        }
+        Ok(counts)
     }
 
     fn outgoing_request(&self, object: usize, stage: &str, host: Option<String>) -> RequestInfo {
