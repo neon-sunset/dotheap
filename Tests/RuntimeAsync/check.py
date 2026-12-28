@@ -59,7 +59,10 @@ def check(binary, folder):
             frame = next(row for row in rows if row["call"].startswith(f"Probe.{name} at runtime state "))
             rows = frame["children"]
         assert rows[0]["call"].startswith(wait), rows
-    group = next(g for g in report("tasks")["groups"] if g["outermostCall"] == "Task.WhenAll")
+    tasks = report("tasks")["groups"]
+    running, = [g for g in tasks if g["outermostCall"].startswith("Probe.Run ")]
+    assert running["state"] == "running" and running["tasks"] == 1, running
+    group = next(g for g in tasks if g["outermostCall"] == "Task.WhenAll")
     task = report("tasks", group["example"])
     assert task["calls"] == 5 and task["state"] == "waiting", task
     gate = next(d for d in task["details"] if d["call"].startswith("Probe.ReadGate "))

@@ -451,7 +451,7 @@ impl<'a> ExecutionManager<'a> {
                 }
                 return Some(section);
             }
-            map = self.pointer(map, "RangeSectionFragment", "Next")?;
+            map = self.pointer(map, "RangeSectionFragment", "Next")? & !1;
         }
         None
     }

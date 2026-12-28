@@ -53,7 +53,7 @@ fn code_image(platform: Platform) -> (CoreDump, ContractDescriptor) {
         (0x600, 0x1000),
         (0x608, 0x2000),
         (0x610, 0x700),
-        (0x618, 0x620),
+        (0x618, 0x621), // The low bit also tags links between range fragments.
         (0x620, 0x2000),
         (0x628, 0x3000),
         (0x630, 0x740),
